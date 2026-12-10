@@ -22,6 +22,7 @@ jobs:
             build-essential clang libclang-dev pkg-config nasm python3-pil dpkg-dev \
             libpipewire-0.3-dev libspa-0.2-dev libpulse-dev libv4l-dev libvulkan-dev \
             libasound2-dev libwayland-dev libx11-dev libxcb1-dev libxkbcommon-dev libwebkit2gtk-4.1-dev ffmpeg \
+            libavcodec-dev libavutil-dev \
             libxkbcommon-x11-dev libxcb-xkb-dev libxcb-randr0-dev libxcb-render0-dev \
             libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xinerama0-dev libxcursor-dev \
             libxi-dev libxrandr-dev libxss-dev libegl1-mesa-dev libgl1-mesa-dev

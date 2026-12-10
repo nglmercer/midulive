@@ -390,16 +390,6 @@ struct AudioSessions {
     system: Option<CaptureSessionHandle>,
 }
 
-#[cfg(target_os = "linux")]
-fn nvenc_hevc_available() -> bool {
-    platform::nvenc::hevc_available()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn nvenc_hevc_available() -> bool {
-    false
-}
-
 #[derive(Clone)]
 pub struct Engine {
     inner: Arc<Inner>,
@@ -1073,30 +1063,10 @@ impl Engine {
             }
         }
         let out = &config.output;
-        #[cfg(target_os = "macos")]
         let kind = out.record_codec.encoder_kind();
         #[cfg(target_os = "linux")]
-        let kind = if out.encoder == EncoderKind::H264Software {
-            // `--selftest --software` y la selección explícita de software deben
-            // ser válidas también en máquinas sin GPU: la grabación no puede
-            // quedarse en un codec hardware que no existe.
-            EncoderKind::H264Software
-        } else if out.record_codec == crate::config::RecordCodec::Hevc && !nvenc_hevc_available() {
-            log::warn!("HEVC/NVENC no está disponible en Linux; la grabación usa H.264");
-            EncoderKind::H264Hardware
-        } else {
-            out.record_codec.encoder_kind()
-        };
-        let info = SessionInfo {
-            width: video.width,
-            height: video.height,
-            fps: video.fps,
-            video_kbps,
-            audio_kbps: out.audio_bitrate_kbps,
-            hevc: kind.is_hevc(),
-        };
+        let kind = if out.encoder == EncoderKind::H264Software { EncoderKind::H264Software } else { kind };
         let hub = Arc::new(Hub::default());
-        hub.push(&flv::metadata_packet(&info.stream_info()));
         let encoder_cfg = VideoEncoderConfig {
             width: video.width,
             height: video.height,
@@ -1110,8 +1080,30 @@ impl Engine {
             #[cfg(target_os = "macos")]
             quality: out.record_quality.vt_quality(),
         };
-        let sink_hub = hub.clone();
-        let encoder: VideoEncoderHandle = Arc::new(VideoEncoder::new(&encoder_cfg, Box::new(move |pkt| sink_hub.push(&pkt)))?);
+        let create = |cfg: &VideoEncoderConfig| {
+            let sink_hub = hub.clone();
+            VideoEncoder::new(cfg, Box::new(move |pkt| sink_hub.push(&pkt)))
+        };
+        let result = create(&encoder_cfg);
+        #[cfg(target_os = "linux")]
+        let (kind, result) = match result {
+            Err(error) if kind.is_hevc() => {
+                log::warn!("Grabación HEVC no disponible; se usa H.264: {error}");
+                let fallback = VideoEncoderConfig { kind: EncoderKind::H264Hardware, ..encoder_cfg };
+                (fallback.kind, create(&fallback))
+            }
+            result => (kind, result),
+        };
+        let encoder: VideoEncoderHandle = Arc::new(result?);
+        let info = SessionInfo {
+            width: video.width,
+            height: video.height,
+            fps: video.fps,
+            video_kbps,
+            audio_kbps: out.audio_bitrate_kbps,
+            hevc: kind.is_hevc(),
+        };
+        hub.push(&flv::metadata_packet(&info.stream_info()));
         let mut guard = self.inner.session.lock();
         let session = self.ensure_session(&mut guard, config)?;
         session.audio.add(&hub);
@@ -1451,6 +1443,10 @@ impl Engine {
                     canvas,
                     kind: pipeline.kind,
                     hardware: pipeline.encoder.hardware(),
+                    #[cfg(target_os = "linux")]
+                    backend: pipeline.encoder.backend_name(),
+                    #[cfg(target_os = "macos")]
+                    backend: None,
                     detail: None,
                 });
                 stats.bitrates.push(CanvasBitrate {
@@ -1484,6 +1480,10 @@ impl Engine {
                     canvas: Canvas::Main,
                     kind: recording.kind,
                     hardware: recording.encoder.hardware(),
+                    #[cfg(target_os = "linux")]
+                    backend: recording.encoder.backend_name(),
+                    #[cfg(target_os = "macos")]
+                    backend: None,
                     detail: Some(tr("Grabación", "Recording").into()),
                 });
                 if let Some(r) = recording.hub.recorder.read().as_ref() {
@@ -2278,10 +2278,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
 fn recording_quality_uses_dedicated_high_bitrate_encoder_and_releases_cleanly() {
     use crate::config::{RecordCodec, RecordQuality};
     let files = tempfile::tempdir().unwrap();
-    for (codec, expected_kind) in [
-        (RecordCodec::Hevc, if cfg!(target_os = "linux") && !nvenc_hevc_available() { EncoderKind::H264Hardware } else { EncoderKind::HevcHardware }),
-        (RecordCodec::H264, EncoderKind::H264Hardware),
-    ] {
+    for codec in [RecordCodec::Hevc, RecordCodec::H264] {
         let mut cfg = Config::default();
         cfg.audio.mic_enabled = false;
         cfg.audio.system_enabled = false;
@@ -2295,19 +2292,21 @@ fn recording_quality_uses_dedicated_high_bitrate_encoder_and_releases_cleanly() 
 
         let (engine, _preview) = Engine::new(&cfg);
         let path = engine.start_record(&cfg).unwrap();
-        {
+        let actual_kind = {
             let guard = engine.inner.session.lock();
             let session = guard.as_ref().unwrap();
             assert!(session.pipelines[0].is_none(), "no crea pipeline de emisión sólo por grabar");
             let rec = session.recording.as_ref().expect("codificador dedicado de grabación");
-            assert_eq!(rec.kind, expected_kind);
-            assert_eq!(rec.info.hevc, expected_kind.is_hevc());
+            let allow_fallback = cfg!(target_os = "linux") && codec == RecordCodec::Hevc;
+            assert!(rec.kind == codec.encoder_kind() || (allow_fallback && rec.kind == EncoderKind::H264Hardware));
+            assert_eq!(rec.info.hevc, rec.kind.is_hevc());
             assert_eq!(rec.info.video_kbps, RecordQuality::High.bitrate_kbps(1280, 720, 30).unwrap());
             assert!(rec.info.video_kbps > cfg.output.video_bitrate_kbps);
             assert!(rec.governor.is_none(), "el bitrate dinámico de red no debe degradar la grabación");
-        }
+            rec.kind
+        };
         let stats = engine.stats();
-        assert!(stats.encoders.iter().any(|e| e.detail.as_deref() == Some("Grabación") && e.kind == expected_kind));
+        assert!(stats.encoders.iter().any(|e| e.detail.as_deref() == Some("Grabación") && e.kind == actual_kind));
         std::thread::sleep(Duration::from_millis(200));
         engine.stop_record();
         engine.wait_for_outputs();

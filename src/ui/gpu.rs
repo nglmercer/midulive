@@ -208,17 +208,25 @@ fn stages(s: &Stats, configured: EncoderKind, cx: &App) -> Div {
 }
 
 fn encoder_name(kind: EncoderKind, status: Option<&EncoderStatus>) -> String {
-    let base = match kind {
-        EncoderKind::H264Hardware => "VideoToolbox H.264",
-        EncoderKind::HevcHardware => "VideoToolbox HEVC",
-        EncoderKind::H264Software => tr("VideoToolbox H.264 por software (CPU)", "VideoToolbox H.264 software (CPU)"),
+    #[cfg(target_os = "linux")]
+    return match status.and_then(|s| s.backend) {
+        Some(backend) => format!("{backend} · {}", if kind.is_hevc() { "HEVC" } else { "H.264" }),
+        None => kind.label().into(),
     };
-    match (kind, status.and_then(|s| s.hardware)) {
-        (EncoderKind::H264Software, _) => base.into(),
-        (_, Some(true)) => format!("{base} · hardware (Media Engine)"),
-        (_, Some(false)) => trf!("{base} · ¡en la CPU!", "{base} · on the CPU!"),
-        (_, None) => format!("{base} · hardware"),
-    }
+    #[cfg(target_os = "macos")]
+    {
+        let base = match kind {
+            EncoderKind::H264Hardware => "VideoToolbox H.264",
+            EncoderKind::HevcHardware => "VideoToolbox HEVC",
+            EncoderKind::H264Software => tr("VideoToolbox H.264 por software (CPU)", "VideoToolbox H.264 software (CPU)"),
+        };
+        match (kind, status.and_then(|s| s.hardware)) {
+            (EncoderKind::H264Software, _) => base.into(),
+            (_, Some(true)) => format!("{base} · hardware (Media Engine)"),
+            (_, Some(false)) => trf!("{base} · ¡en la CPU!", "{base} · on the CPU!"),
+            (_, None) => format!("{base} · hardware"),
+        }
+        }
 }
 
 fn encoder_level(e: &EncoderStatus) -> Level {

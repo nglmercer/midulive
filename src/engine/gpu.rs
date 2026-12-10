@@ -42,6 +42,7 @@ pub struct EncoderStatus {
     pub kind: EncoderKind,
     /// `None`: VideoToolbox no lo informa.
     pub hardware: Option<bool>,
+    pub backend: Option<&'static str>,
     /// Para quién es, si no es el codificador del lienzo (p. ej. «Twitch 1280×720»).
     pub detail: Option<String>,
 }
@@ -324,14 +325,14 @@ mod tests {
 
     #[test]
     fn todo_en_gpu_es_verde() {
-        let enc = [EncoderStatus { canvas: Canvas::Main, kind: EncoderKind::H264Hardware, hardware: Some(true), detail: None }];
+        let enc = [EncoderStatus { canvas: Canvas::Main, kind: EncoderKind::H264Hardware, hardware: Some(true), backend: None, detail: None }];
         assert!(diagnose(&gpu(), &enc, EncoderKind::H264Hardware, 0).is_empty());
         assert_eq!(level(&[]), Level::Ok);
     }
 
     #[test]
     fn codificador_que_cae_a_cpu_es_rojo() {
-        let enc = [EncoderStatus { canvas: Canvas::Main, kind: EncoderKind::HevcHardware, hardware: Some(false), detail: None }];
+        let enc = [EncoderStatus { canvas: Canvas::Main, kind: EncoderKind::HevcHardware, hardware: Some(false), backend: None, detail: None }];
         let f = diagnose(&gpu(), &enc, EncoderKind::HevcHardware, 0);
         assert_eq!(level(&f), Level::Bad);
         assert!(f[0].title.contains("CPU"));
@@ -342,7 +343,7 @@ mod tests {
         let f = diagnose(&gpu(), &[], EncoderKind::H264Software, 0);
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].action, Some(Fix::UseHardwareEncoder));
-        let enc = [EncoderStatus { canvas: Canvas::Main, kind: EncoderKind::H264Software, hardware: Some(false), detail: None }];
+        let enc = [EncoderStatus { canvas: Canvas::Main, kind: EncoderKind::H264Software, hardware: Some(false), backend: None, detail: None }];
         let f = diagnose(&gpu(), &enc, EncoderKind::H264Software, 0);
         assert_eq!(f.len(), 1, "el software elegido no es una caída a CPU");
         assert_eq!(level(&f), Level::Warn);

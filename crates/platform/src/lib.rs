@@ -88,6 +88,8 @@ pub mod process;
 #[cfg(target_os = "linux")]
 pub mod v4l2;
 #[cfg(target_os = "linux")]
+pub mod vaapi;
+#[cfg(target_os = "linux")]
 pub mod vulkan;
 #[cfg(target_os = "linux")]
 pub mod vulkan_compositor;

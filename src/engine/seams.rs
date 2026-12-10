@@ -69,6 +69,10 @@ pub trait VideoEncoderSeam: Send + Sync + 'static {
     /// `Some(true)` si usa hardware, `Some(false)` si es software y `None` si el
     /// backend no lo informa.
     fn hardware(&self) -> Option<bool>;
+    #[cfg(target_os = "linux")]
+    fn backend_name(&self) -> Option<&'static str> {
+        None
+    }
     /// Puede consumir `PixelBuffer::gpu_texture()` sin readback CPU.
     fn accepts_gpu_frames(&self) -> bool {
         false
@@ -92,6 +96,11 @@ pub trait VideoEncoderSeam: Send + Sync + 'static {
 impl VideoEncoderSeam for super::video_encoder::VideoEncoder {
     fn hardware(&self) -> Option<bool> {
         super::video_encoder::VideoEncoder::hardware(self)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn backend_name(&self) -> Option<&'static str> {
+        Some(super::video_encoder::VideoEncoder::backend_name(self))
     }
 
     #[cfg(target_os = "linux")]

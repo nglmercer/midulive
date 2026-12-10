@@ -1,9 +1,7 @@
 //! Codificador de vídeo en Linux.
 //!
-//! Punto de integración del backend OpenH264/NVENC/Vulkan Video. La primera
-//! etapa conserva exactamente la API del codificador de macOS para que el engine
-//! sea multiplataforma; las sesiones fallan de forma explícita hasta añadir el
-//! backend real en `crates/platform`.
+//! Selección de backend Vulkan Video/VA-API/NVENC/OpenH264. Los codificadores
+//! comparten el reloj de keyframes, los PTS y la salida FLV del motor.
 
 use super::flv::{self, MediaPacket};
 use super::sys::PixelBuffer;
@@ -125,8 +123,13 @@ fn vulkan_outputs(frames: Vec<platform::vulkan_video::VulkanEncodedFrame>) -> Ve
         .collect()
 }
 
+fn vaapi_outputs(frames: Vec<(platform::h264::EncodedFrame, u64)>) -> Vec<EncodedOutput> {
+    frames.into_iter().map(|(encoded, pts_ms)| EncodedOutput { encoded, pts_ms }).collect()
+}
+
 enum LinuxEncoderBackend {
     VulkanVideo(platform::vulkan_video::VulkanVideoEncoder),
+    Vaapi(platform::vaapi::VaapiEncoder),
     Nvenc(platform::nvenc::NvencH264Encoder),
     OpenH264(platform::h264::H264Encoder),
 }
@@ -142,6 +145,7 @@ impl LinuxEncoderBackend {
             Self::VulkanVideo(encoder) => encoder
                 .encode_nv12(frame, keyframe, pts_ms)
                 .map(vulkan_outputs),
+            Self::Vaapi(encoder) => encoder.encode_nv12(frame, keyframe, pts_ms).map(vaapi_outputs),
             Self::Nvenc(encoder) => encoder
                 .encode_nv12(frame, keyframe)
                 .map(|encoded| one_output(encoded, pts_ms)),
@@ -151,11 +155,57 @@ impl LinuxEncoderBackend {
         }
     }
 
-    fn set_bitrate(&mut self, kbps: u32) -> bool {
-        match self {
-            Self::VulkanVideo(encoder) => encoder.set_bitrate(kbps),
-            Self::Nvenc(encoder) => encoder.set_bitrate(kbps),
-            Self::OpenH264(encoder) => encoder.set_bitrate(kbps),
+    fn hardware(cfg: &VideoEncoderConfig) -> Result<Self, String> {
+        let hevc = cfg.kind.is_hevc();
+        let abr = cfg.rate_control == RateControl::Abr;
+        let codec = if hevc {
+            platform::vulkan_video::VulkanVideoCodec::Hevc
+        } else {
+            platform::vulkan_video::VulkanVideoCodec::H264
+        };
+        let vulkan_error = match platform::vulkan_video::VulkanVideoEncoder::new(
+            codec, cfg.width, cfg.height, cfg.fps, cfg.bitrate_kbps, cfg.keyframe_sec, abr, cfg.real_time,
+        ) {
+            Ok(encoder) => {
+                log::info!("{codec:?}: codificación Vulkan Video activa");
+                return Ok(Self::VulkanVideo(encoder));
+            }
+            Err(error) => error,
+        };
+        let va_profile = match cfg.profile {
+            H264Profile::Baseline => platform::vaapi::Profile::Baseline,
+            H264Profile::Main => platform::vaapi::Profile::Main,
+            H264Profile::High => platform::vaapi::Profile::High,
+        };
+        let va_error = match platform::vaapi::VaapiEncoder::new(
+            cfg.width, cfg.height, cfg.fps, cfg.bitrate_kbps, cfg.keyframe_sec, hevc, va_profile, abr,
+        ) {
+            Ok(encoder) => {
+                log::info!("{codec:?}: codificación VA-API activa en {}", encoder.device().display());
+                return Ok(Self::Vaapi(encoder));
+            }
+            Err(error) => error,
+        };
+        let nvenc_profile = match cfg.profile {
+            H264Profile::Baseline => platform::nvenc::NvencH264Profile::Baseline,
+            H264Profile::Main => platform::nvenc::NvencH264Profile::Main,
+            H264Profile::High => platform::nvenc::NvencH264Profile::High,
+        };
+        let nvenc = if hevc {
+            platform::nvenc::NvencEncoder::new_hevc(
+                cfg.width, cfg.height, cfg.fps, cfg.bitrate_kbps, cfg.keyframe_sec, abr, cfg.real_time,
+            )
+        } else {
+            platform::nvenc::NvencH264Encoder::new(
+                cfg.width, cfg.height, cfg.fps, cfg.bitrate_kbps, cfg.keyframe_sec, nvenc_profile, abr, cfg.real_time,
+            )
+        };
+        match nvenc {
+            Ok(encoder) => {
+                log::info!("{codec:?}: codificación NVENC activa");
+                Ok(Self::Nvenc(encoder))
+            }
+            Err(error) => Err(format!("Vulkan Video: {vulkan_error}; VA-API: {va_error}; NVENC: {error}")),
         }
     }
 }
@@ -194,105 +244,25 @@ impl VideoEncoder {
         sink: PacketSink,
         keyframes: Arc<KeyframeClock>,
     ) -> Result<Self> {
-        // En NVIDIA, H264/HEVC hardware usa NVENC. H.264 conserva OpenH264
-        // como fallback explícito hasta completar el backend multi-vendor de
-        // Vulkan Video; así una configuración macOS sigue abriendo en Linux.
-        let high_profile = cfg.profile == H264Profile::High;
-        let mut backend = None;
-        if cfg.kind == EncoderKind::HevcHardware {
-            match platform::vulkan_video::VulkanVideoEncoder::new(
-                platform::vulkan_video::VulkanVideoCodec::Hevc,
-                cfg.width,
-                cfg.height,
-                cfg.fps,
-                cfg.bitrate_kbps,
-                cfg.keyframe_sec,
-                cfg.rate_control == RateControl::Abr,
-                cfg.real_time,
-            ) {
-                Ok(encoder) => {
-                    log::info!("HEVC Linux: codificación Vulkan Video por hardware activa");
-                    backend = Some(LinuxEncoderBackend::VulkanVideo(encoder));
-                }
-                Err(vulkan_error) => match platform::nvenc::NvencEncoder::new_hevc(
-                    cfg.width,
-                    cfg.height,
-                    cfg.fps,
-                    cfg.bitrate_kbps,
-                    cfg.keyframe_sec,
-                    cfg.rate_control == RateControl::Abr,
-                    cfg.real_time,
-                ) {
-                    Ok(encoder) => {
-                        log::info!("HEVC Linux: codificación NVENC por hardware activa");
-                        backend = Some(LinuxEncoderBackend::Nvenc(encoder));
-                    }
-                    Err(nvenc_error) => bail!(
-                        "HEVC hardware no está disponible en esta máquina Linux (Vulkan Video: {vulkan_error}; NVENC: {nvenc_error})"
-                    ),
-                },
-            }
-        } else if cfg.kind == EncoderKind::H264Hardware {
-            let profile = match cfg.profile {
-                H264Profile::Baseline => platform::nvenc::NvencH264Profile::Baseline,
-                H264Profile::Main => platform::nvenc::NvencH264Profile::Main,
-                H264Profile::High => platform::nvenc::NvencH264Profile::High,
-            };
-            match platform::vulkan_video::VulkanVideoEncoder::new(
-                platform::vulkan_video::VulkanVideoCodec::H264,
-                cfg.width,
-                cfg.height,
-                cfg.fps,
-                cfg.bitrate_kbps,
-                cfg.keyframe_sec,
-                cfg.rate_control == RateControl::Abr,
-                cfg.real_time,
-            ) {
-                Ok(encoder) => {
-                    log::info!("H.264 Linux: codificación Vulkan Video por hardware activa");
-                    backend = Some(LinuxEncoderBackend::VulkanVideo(encoder));
-                }
-                Err(vulkan_error) => {
-                    log::warn!(
-                        "Vulkan Video H.264 no disponible; se prueba NVENC/OpenH264: {vulkan_error}"
-                    );
-                    match platform::nvenc::NvencH264Encoder::new(
-                        cfg.width,
-                        cfg.height,
-                        cfg.fps,
-                        cfg.bitrate_kbps,
-                        cfg.keyframe_sec,
-                        profile,
-                        cfg.rate_control == RateControl::Abr,
-                        cfg.real_time,
-                    ) {
-                        Ok(encoder) => {
-                            log::info!("H.264 Linux: codificación NVENC por hardware activa");
-                            backend = Some(LinuxEncoderBackend::Nvenc(encoder));
-                        }
-                        Err(error) => {
-                            log::warn!("NVENC no disponible; H.264 cae a OpenH264: {error}")
-                        }
-                    }
+        let backend = if cfg.kind == EncoderKind::H264Software {
+            None
+        } else {
+            match LinuxEncoderBackend::hardware(cfg) {
+                Ok(backend) => Some(backend),
+                Err(error) if cfg.kind.is_hevc() => bail!("HEVC Linux no disponible ({error})"),
+                Err(error) => {
+                    log::warn!("H.264 Linux usa OpenH264 ({error})");
+                    None
                 }
             }
-        }
-        let hardware = matches!(
-            backend,
-            Some(LinuxEncoderBackend::Nvenc(_) | LinuxEncoderBackend::VulkanVideo(_))
-        );
+        };
+        let hardware = matches!(backend, Some(LinuxEncoderBackend::Nvenc(_) | LinuxEncoderBackend::VulkanVideo(_)));
         let encoder = match backend {
             Some(backend) => backend,
             None => LinuxEncoderBackend::OpenH264(
                 platform::h264::H264Encoder::new(
-                    cfg.width,
-                    cfg.height,
-                    cfg.fps,
-                    cfg.bitrate_kbps,
-                    cfg.keyframe_sec,
-                    high_profile,
-                )
-                .map_err(anyhow::Error::msg)?,
+                    cfg.width, cfg.height, cfg.fps, cfg.bitrate_kbps, cfg.keyframe_sec, cfg.profile == H264Profile::High,
+                ).map_err(anyhow::Error::msg)?,
             ),
         };
         Ok(Self {
@@ -310,7 +280,20 @@ impl VideoEncoder {
     }
 
     pub fn hardware(&self) -> Option<bool> {
+        // VA-API describe la interfaz, no si el driver se apoya en CPU o GPU.
+        if matches!(&*self.encoder.lock(), LinuxEncoderBackend::Vaapi(_)) {
+            return None;
+        }
         Some(self.hardware)
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        match &*self.encoder.lock() {
+            LinuxEncoderBackend::VulkanVideo(_) => "Vulkan Video",
+            LinuxEncoderBackend::Vaapi(_) => "VA-API",
+            LinuxEncoderBackend::Nvenc(_) => "NVENC",
+            LinuxEncoderBackend::OpenH264(_) => "OpenH264",
+        }
     }
 
     pub fn accepts_gpu_frames(&self) -> bool {
@@ -345,8 +328,26 @@ impl VideoEncoder {
                     }
                     (changed, drained)
                 }
-                _ => {
-                    let changed = backend.set_bitrate(kbps);
+                LinuxEncoderBackend::Vaapi(encoder) => match encoder.set_bitrate(kbps) {
+                    Ok(()) => {
+                        self.bitrate_kbps.store(kbps, Ordering::Relaxed);
+                        self.request(KeyframeNeed::Now);
+                        (true, Vec::new())
+                    }
+                    Err(error) => {
+                        log::warn!("VA-API: no se pudo cambiar el bitrate: {error}");
+                        (false, Vec::new())
+                    }
+                },
+                LinuxEncoderBackend::Nvenc(encoder) => {
+                    let changed = encoder.set_bitrate(kbps);
+                    if changed {
+                        self.bitrate_kbps.store(kbps, Ordering::Relaxed);
+                    }
+                    (changed, Vec::new())
+                }
+                LinuxEncoderBackend::OpenH264(encoder) => {
+                    let changed = encoder.set_bitrate(kbps);
                     if changed {
                         self.bitrate_kbps.store(kbps, Ordering::Relaxed);
                     }
@@ -437,7 +438,7 @@ impl VideoEncoder {
         true
     }
 
-    /// Drena la cola de Vulkan Video antes de soltar la sesión. Sin este flush
+    /// Drena los encoders asíncronos antes de soltar la sesión. Sin este flush
     /// los últimos frames quedarían dentro del codificador al cerrar grabación.
     pub fn flush(&self) {
         let outputs = {
@@ -447,6 +448,13 @@ impl VideoEncoder {
                     Ok(frames) => vulkan_outputs(frames),
                     Err(error) => {
                         log::warn!("vídeo Linux: no se pudo vaciar Vulkan Video: {error}");
+                        Vec::new()
+                    }
+                },
+                LinuxEncoderBackend::Vaapi(encoder) => match encoder.flush() {
+                    Ok(frames) => vaapi_outputs(frames),
+                    Err(error) => {
+                        log::warn!("VA-API: no se pudo vaciar la cola: {error}");
                         Vec::new()
                     }
                 },

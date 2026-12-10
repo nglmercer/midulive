@@ -416,6 +416,10 @@ impl Engine {
                     canvas: t.canvas,
                     kind: t.kind,
                     hardware: t.encoder.hardware(),
+                    #[cfg(target_os = "linux")]
+                    backend: t.encoder.backend_name(),
+                    #[cfg(target_os = "macos")]
+                    backend: None,
                     detail: Some(format!("Twitch {}×{}", t.width, t.height)),
                 });
             }
