@@ -9,7 +9,7 @@ use crate::config::{EncoderKind, H264Profile, RateControl};
 use anyhow::{Result, bail};
 use parking_lot::Mutex;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 #[derive(Clone, Debug)]
 pub struct VideoEncoderConfig {
@@ -215,6 +215,9 @@ pub struct VideoEncoder {
     track: u8,
     input_size: (u32, u32),
     encoder: Mutex<LinuxEncoderBackend>,
+    /// Serializa un envío completo, incluidos sus paquetes, con el cierre final.
+    submission: Mutex<()>,
+    finished: AtomicBool,
     hardware: bool,
     bitrate_kbps: AtomicU32,
     encoded: AtomicU64,
@@ -270,6 +273,8 @@ impl VideoEncoder {
             track,
             input_size,
             encoder: Mutex::new(encoder),
+            submission: Mutex::new(()),
+            finished: AtomicBool::new(false),
             hardware,
             bitrate_kbps: AtomicU32::new(cfg.bitrate_kbps),
             encoded: AtomicU64::new(0),
@@ -313,6 +318,9 @@ impl VideoEncoder {
         // recreación del encoder. Sus paquetes conservan el PTS original.
         let (changed, outputs) = {
             let mut backend = self.encoder.lock();
+            if self.finished.load(Ordering::Relaxed) {
+                return false;
+            }
             match &mut *backend {
                 LinuxEncoderBackend::VulkanVideo(encoder) => {
                     let drained = match encoder.flush() {
@@ -387,6 +395,11 @@ impl VideoEncoder {
         _duration_ms: u64,
         tick: FrameTick,
     ) -> bool {
+        let _submission = self.submission.lock();
+        if self.finished.load(Ordering::Relaxed) {
+            // El compositor puede conservar un snapshot anterior de la sesión.
+            return true;
+        }
         let keyframe = self.keyframe_at(tick);
         if frame.width() as u32 != self.input_size.0 || frame.height() as u32 != self.input_size.1 {
             self.failed.fetch_add(1, Ordering::Relaxed);
@@ -441,8 +454,12 @@ impl VideoEncoder {
     /// Drena los encoders asíncronos antes de soltar la sesión. Sin este flush
     /// los últimos frames quedarían dentro del codificador al cerrar grabación.
     pub fn flush(&self) {
+        let _submission = self.submission.lock();
         let outputs = {
             let mut backend = self.encoder.lock();
+            if self.finished.swap(true, Ordering::Relaxed) {
+                return;
+            }
             match &mut *backend {
                 LinuxEncoderBackend::VulkanVideo(encoder) => match encoder.flush() {
                     Ok(frames) => vulkan_outputs(frames),
@@ -479,4 +496,29 @@ impl Drop for VideoEncoder {
     fn drop(&mut self) {
         self.flush();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn late_video_frames_are_discarded_after_final_drain() {
+    use platform::cv::{BufferPool, ColorMatrix, PIXEL_FORMAT_NV12_VIDEO_RANGE};
+
+    let cfg = VideoEncoderConfig {
+        width: 64, height: 64, fps: 30, bitrate_kbps: 400, keyframe_sec: 2,
+        kind: EncoderKind::H264Software, profile: H264Profile::High,
+        rate_control: RateControl::Cbr, real_time: true,
+    };
+    let encoder = VideoEncoder::new(&cfg, Box::new(|_| {})).unwrap();
+    let pool = BufferPool::new(64, 64, PIXEL_FORMAT_NV12_VIDEO_RANGE, ColorMatrix::Bt709).unwrap();
+    let frame = pool.next().unwrap();
+
+    assert!(encoder.encode(&frame, 0, 33));
+    encoder.flush();
+    let count = encoder.frames_encoded();
+    assert_eq!(count, 1);
+    assert!(encoder.encode(&frame, 33, 33));
+    assert!(!encoder.set_bitrate(300));
+    encoder.flush();
+    assert_eq!(encoder.frames_encoded(), count);
+    assert_eq!(encoder.frames_failed(), 0);
 }
