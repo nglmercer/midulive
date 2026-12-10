@@ -73,6 +73,21 @@ forge run --release
 
 Signing in to Twitch or YouTube needs your own app credentials in `.env.local`: see [Development](docs/DEVELOPMENT.md#platform-credentials).
 
+### Microphone noise reduction
+
+Run `forge run --features noise-filter` and turn on **Noise reduction** in **Settings → Audio**.
+The switch applies to the microphone and defaults to off. The filter uses the Rust implementation of [RNNoise](https://github.com/nglmercer/nnnoiseless) by default.
+
+To try Inworld Voice Isolator, download the [streaming ONNX model](https://huggingface.co/moonbox-dev/voice-isolator-realtime-ONNX/blob/8035e2f264016717b8d10538780fd1e966749d90/fp16/model.onnx) and install a native [ONNX Runtime shared library](https://github.com/microsoft/onnxruntime/releases) with API 24 or later.
+
+```sh
+MIDULIVE_VOICE_ISOLATOR_MODEL=/path/to/model.onnx \
+ORT_DYLIB_PATH=/path/to/libonnxruntime.so \
+forge run --features noise-filter
+```
+
+On macOS, use the path to `libonnxruntime.dylib`. Midulive loads the model locally in a separate CPU process. It uses RNNoise while loading, if the model misses the real-time deadline, or if the model cannot start. Audio settings show the active filter. The Inworld path adds about 256 ms to the microphone when active.
+
 ## Thanks
 
 To [OBS Studio](https://obsproject.com) and everyone who has built it over the years. For more than a decade they have made live streaming free and open for everyone, and their work is the bar every streaming app is measured against. Midulive is an independent project that shares no code with OBS Studio, but it owes a lot to the path they opened. Thank you.

@@ -1261,6 +1261,38 @@ impl SettingsView {
             tr("Salida guardada (no conectada)", "Saved output (not connected)").into()
         });
         let cx: &App = cx;
+        #[cfg(feature = "noise-filter")]
+        let noise_filter = {
+            use crate::engine::noise_filter::Status;
+            let description = match m.engine.mixer().mic_noise_filter_status() {
+                Status::Off => tr("Reduce el ruido de fondo del micrófono.", "Reduces microphone background noise."),
+                Status::Rnnoise => tr("RNNoise activo.", "RNNoise active."),
+                Status::Starting => tr(
+                    "RNNoise activo mientras se inicia Voice Isolator.",
+                    "RNNoise active while Voice Isolator starts.",
+                ),
+                Status::Inworld => tr("Inworld Voice Isolator activo.", "Inworld Voice Isolator active."),
+                Status::TooSlow => tr(
+                    "RNNoise activo. Voice Isolator no alcanza tiempo real.",
+                    "RNNoise active. Voice Isolator missed the real-time deadline.",
+                ),
+                Status::Unavailable => tr(
+                    "RNNoise activo. Voice Isolator no está disponible.",
+                    "RNNoise active. Voice Isolator is unavailable.",
+                ),
+            };
+            row(
+                tr("Reducción de ruido", "Noise reduction"),
+                Some(description),
+                Switch::new("mic-noise-filter").checked(audio.mic_noise_filter).disabled(!audio.mic_enabled).on_change(
+                    on(main, |m, on: &bool, _, cx| {
+                        m.config.audio.mic_noise_filter = *on;
+                        m.audio_changed(cx);
+                    }),
+                ),
+                cx,
+            )
+        };
         v_flex()
             .gap_6()
             .child(group(
@@ -1300,6 +1332,8 @@ impl SettingsView {
                         ),
                         cx,
                     ),
+                    #[cfg(feature = "noise-filter")]
+                    noise_filter,
                 ],
                 cx,
             ))

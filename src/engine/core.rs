@@ -807,6 +807,8 @@ impl Engine {
                 sessions.mic = Some((device, session));
             }
         }
+        #[cfg(feature = "noise-filter")]
+        mixer.set_mic_noise_filter(audio.mic_enabled && audio.mic_noise_filter);
         // Audio del sistema
         if audio.system_enabled != sessions.system.is_some() {
             if let Some(old) = sessions.system.take() {

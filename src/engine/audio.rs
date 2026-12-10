@@ -1,6 +1,8 @@
 //! Mezclador de audio (48 kHz estéreo float) y codificador AAC-LC (AudioToolbox).
 
 use super::flv::{self, MediaPacket};
+#[cfg(feature = "noise-filter")]
+use super::noise_filter::{MicNoiseFilter, Status as NoiseFilterStatus};
 use super::seams::AudioEncoderHandle;
 use super::voice::{ClipDetector, LIMITER_LOOKAHEAD, Limiter, VoiceChain};
 use anyhow::{Result, bail};
@@ -42,6 +44,8 @@ pub struct AudioInput {
     primed: AtomicBool,
     volume: AtomicU32,
     muted: AtomicBool,
+    #[cfg(feature = "noise-filter")]
+    noise_filter_generation: AtomicU64,
     peak: [AtomicU32; 2],
     /// Marca de tiempo (ns) del último push; para saber si la entrada está viva.
     last_push_ns: AtomicU64,
@@ -182,6 +186,8 @@ impl Default for AudioInput {
             primed: AtomicBool::new(false),
             volume: AtomicU32::new(1.0f32.to_bits()),
             muted: AtomicBool::new(false),
+            #[cfg(feature = "noise-filter")]
+            noise_filter_generation: AtomicU64::new(0),
             peak: [AtomicU32::new(0), AtomicU32::new(0)],
             last_push_ns: AtomicU64::new(0),
             fix_one_sided: false,
@@ -264,6 +270,11 @@ impl AudioInput {
     }
 
     pub fn set_muted(&self, m: bool) {
+        #[cfg(feature = "noise-filter")]
+        if self.muted.swap(m, Ordering::Relaxed) != m {
+            self.noise_filter_generation.fetch_add(1, Ordering::Release);
+        }
+        #[cfg(not(feature = "noise-filter"))]
         self.muted.store(m, Ordering::Relaxed);
     }
 
@@ -295,6 +306,8 @@ impl AudioInput {
             peak.store(0, Ordering::Relaxed);
         }
         self.primed.store(false, Ordering::Relaxed);
+        #[cfg(feature = "noise-filter")]
+        self.noise_filter_generation.fetch_add(1, Ordering::Release);
     }
 
     // Si se supera la latencia máxima, sólo se conserva la mitad más reciente.
@@ -451,6 +464,14 @@ impl AudioInput {
 
     /// Suma un bloque al `mix`. Devuelve true si la entrada aportó muestras a la mezcla.
     fn mix_into(&self, mix: &mut [f32], block_time: Instant) -> bool {
+        self.mix_with_gain(mix, block_time, self.gain(), true)
+    }
+
+    fn gain(&self) -> f32 {
+        if self.muted.load(Ordering::Relaxed) { 0.0 } else { load_f32(&self.volume) }
+    }
+
+    fn mix_with_gain(&self, mix: &mut [f32], block_time: Instant, gain: f32, meter: bool) -> bool {
         let (mix, remainder) = mix.as_chunks_mut::<CHANNELS>();
         debug_assert!(remainder.is_empty());
         let mut buf = self.buf.lock();
@@ -482,7 +503,6 @@ impl AudioInput {
             0
         };
         let mix = &mut mix[offset..];
-        let gain = if self.muted.load(Ordering::Relaxed) { 0.0 } else { load_f32(&self.volume) };
         let mut peak = [0f32; 2];
         let n = mix.len().min(buf.samples.len());
         if gain == 0.0 {
@@ -506,13 +526,18 @@ impl AudioInput {
             }
         }
         buf.drain(..n);
-        for ch in 0..2 {
-            let prev = load_f32(&self.peak[ch]);
-            if peak[ch] > prev {
-                store_f32(&self.peak[ch], peak[ch]);
-            }
+        if meter {
+            self.update_peak(peak);
         }
         true
+    }
+
+    fn update_peak(&self, peak: [f32; CHANNELS]) {
+        for (meter, value) in self.peak.iter().zip(peak) {
+            if value > load_f32(meter) {
+                store_f32(meter, value);
+            }
+        }
     }
 }
 
@@ -695,6 +720,8 @@ impl Encoding {
 pub struct Mixer {
     pub mic: Arc<AudioInput>,
     pub system: Arc<AudioInput>,
+    #[cfg(feature = "noise-filter")]
+    noise_filter: Mutex<MicNoiseFilter>,
     /// Entradas que van y vienen (audio de las fuentes de vídeo). Se sueltan
     /// solas cuando su dueño desaparece.
     media: Mutex<Vec<Weak<AudioInput>>>,
@@ -707,16 +734,23 @@ pub struct Mixer {
 }
 
 impl Mixer {
-    pub fn start() -> Arc<Self> {
-        let mixer = Arc::new(Self {
-            mic: Arc::new(AudioInput::microphone()),
+    fn new(mic: AudioInput) -> Self {
+        Self {
+            mic: Arc::new(mic),
             system: Arc::new(AudioInput::default()),
+            #[cfg(feature = "noise-filter")]
+            noise_filter: Mutex::default(),
             media: Mutex::new(Vec::new()),
             encodings: Mutex::default(),
             limiter: Mutex::default(),
             master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
-            running: AtomicBool::new(true),
-        });
+            running: AtomicBool::new(false),
+        }
+    }
+
+    pub fn start() -> Arc<Self> {
+        let mixer = Arc::new(Self::new(AudioInput::microphone()));
+        mixer.running.store(true, Ordering::Relaxed);
         let weak = Arc::downgrade(&mixer);
         std::thread::Builder::new()
             .name("midulive-audio".into())
@@ -757,6 +791,9 @@ impl Mixer {
 
     fn process(&self, mix: &mut [f32], block_time: Instant, discontinuity: bool) {
         mix.fill(0.0);
+        #[cfg(feature = "noise-filter")]
+        self.mix_mic(mix, block_time, discontinuity);
+        #[cfg(not(feature = "noise-filter"))]
         self.mic.mix_into(mix, block_time);
         self.system.mix_into(mix, block_time);
         self.media.lock().retain(|input| {
@@ -791,6 +828,41 @@ impl Mixer {
         for encoding in self.encodings.lock().iter_mut() {
             encoding.encode(mix, block_time, discontinuity);
         }
+    }
+
+    #[cfg(feature = "noise-filter")]
+    fn mix_mic(&self, mix: &mut [f32], block_time: Instant, discontinuity: bool) {
+        let mut filter = self.noise_filter.lock();
+        if filter.status() == NoiseFilterStatus::Off {
+            self.mic.mix_into(mix, block_time);
+            return;
+        }
+        let generation = self.mic.noise_filter_generation.load(Ordering::Acquire);
+        let gain = self.mic.gain();
+        self.mic.mix_with_gain(mix, block_time, if gain == 0.0 { 0.0 } else { 1.0 }, false);
+        filter.process(mix, generation, discontinuity);
+        if gain == 0.0 || self.mic.muted.load(Ordering::Relaxed) {
+            mix.fill(0.0);
+            return;
+        }
+        let mut peak = [0.0f32; CHANNELS];
+        for frame in mix.as_chunks_mut::<CHANNELS>().0 {
+            for (sample, peak) in frame.iter_mut().zip(&mut peak) {
+                *sample *= gain;
+                *peak = peak.max(sample.abs());
+            }
+        }
+        self.mic.update_peak(peak);
+    }
+
+    #[cfg(feature = "noise-filter")]
+    pub fn set_mic_noise_filter(&self, enabled: bool) {
+        self.noise_filter.lock().enable(enabled);
+    }
+
+    #[cfg(feature = "noise-filter")]
+    pub fn mic_noise_filter_status(&self) -> NoiseFilterStatus {
+        self.noise_filter.lock().status()
     }
 
     /// Añade una entrada a la mezcla mientras siga viva.
@@ -846,6 +918,8 @@ impl Mixer {
     }
 
     pub fn shutdown(&self) {
+        #[cfg(feature = "noise-filter")]
+        self.set_mic_noise_filter(false);
         self.running.store(false, Ordering::Relaxed);
     }
 }
@@ -887,10 +961,7 @@ mod tests {
 
     #[test]
     fn aac_reanchors_to_session_time_after_repeated_mixer_stalls() {
-        let mixer = Mixer {
-            mic: Arc::default(), system: Arc::default(), media: Mutex::default(),
-            encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), running: AtomicBool::new(false),
-        };
+        let mixer = Mixer::new(AudioInput::default());
         let (tx, rx) = std::sync::mpsc::channel();
         let epoch = mixer.start_encoding(160, Box::new(move |pkt| {
             if !pkt.header { tx.send(pkt.ts_ms).unwrap(); }
@@ -917,10 +988,7 @@ mod tests {
     /// Instagram recibe el audio a 44,1 kHz: el mismo, con el mismo reloj.
     #[test]
     fn a_second_rate_keeps_the_clock_of_the_first() {
-        let mixer = Mixer {
-            mic: Arc::default(), system: Arc::default(), media: Mutex::default(),
-            encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), running: AtomicBool::new(false),
-        };
+        let mixer = Mixer::new(AudioInput::default());
         let (tx, rx) = std::sync::mpsc::channel();
         let tx2 = tx.clone();
         let epoch = mixer.start_encoding(160, Box::new(move |pkt| tx.send(pkt).unwrap())).unwrap();
@@ -947,10 +1015,7 @@ mod tests {
     #[test]
     fn manual_resync_keeps_shared_aac_continuous_for_recording() {
         let encode = |resync: bool| {
-            let mixer = Mixer {
-                mic: Arc::default(), system: Arc::default(), media: Mutex::default(),
-                encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), running: AtomicBool::new(false),
-            };
+            let mixer = Mixer::new(AudioInput::default());
             let (tx, rx) = std::sync::mpsc::channel();
             let epoch = mixer.start_encoding(160, Box::new(move |pkt| {
                 if !pkt.header { tx.send(pkt.ts_ms).unwrap(); }
@@ -1139,15 +1204,7 @@ mod tests {
 
     #[test]
     fn media_inputs_mix_until_dropped() {
-        let mixer = Mixer {
-            mic: Arc::new(AudioInput::default()),
-            system: Arc::new(AudioInput::default()),
-            media: Mutex::new(Vec::new()),
-            encodings: Mutex::default(),
-            limiter: Mutex::default(),
-            master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
-            running: AtomicBool::new(false),
-        };
+        let mixer = Mixer::new(AudioInput::default());
         let input = Arc::new(AudioInput::default());
         mixer.add_input(&input);
         input.push_interleaved(&vec![0.25f32; BLOCK_FRAMES * 6], 2, None);
@@ -1163,15 +1220,7 @@ mod tests {
     #[test]
     fn master_peak_follows_input_volume() {
         // La salida se mide después del volumen de cada entrada: es lo que se emite.
-        let mixer = Mixer {
-            mic: Arc::new(AudioInput::default()),
-            system: Arc::new(AudioInput::default()),
-            media: Mutex::new(Vec::new()),
-            encodings: Mutex::default(),
-            limiter: Mutex::default(),
-            master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
-            running: AtomicBool::new(false),
-        };
+        let mixer = Mixer::new(AudioInput::default());
         let mut mix = vec![0f32; BLOCK_FRAMES * CHANNELS];
         mixer.mic.push_interleaved(&vec![0.4f32; BLOCK_FRAMES * 8], 1, None);
         mixer.process(&mut mix, Instant::now(), false);
@@ -1196,15 +1245,7 @@ mod tests {
     fn hot_microphone_is_limited_and_reported_as_clipping() {
         // Un grito que ya llega recortado del micro, con el volumen a +3,5 dB
         // y el audio del sistema sumando encima: nada sale por encima de −1 dBFS.
-        let mixer = Mixer {
-            mic: Arc::new(AudioInput::microphone()),
-            system: Arc::new(AudioInput::default()),
-            media: Mutex::new(Vec::new()),
-            encodings: Mutex::default(),
-            limiter: Mutex::default(),
-            master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
-            running: AtomicBool::new(false),
-        };
+        let mixer = Mixer::new(AudioInput::microphone());
         mixer.mic.set_voice_processing(true);
         mixer.mic.set_volume(1.5);
         assert!(!mixer.mic.clipping());

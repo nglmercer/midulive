@@ -24,6 +24,8 @@ pub mod media;
 #[cfg(target_os = "linux")]
 #[path = "media_linux.rs"]
 pub mod media;
+#[cfg(feature = "noise-filter")]
+pub mod noise_filter;
 pub mod output;
 pub mod recorder;
 pub mod rtmp;
