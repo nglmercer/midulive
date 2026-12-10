@@ -7,7 +7,7 @@
 //! el dispositivo no trabaja a 48 kHz.
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{Device, FromSample, Host, HostId, Sample, SampleFormat, SizedSample, Stream, SupportedStreamConfig};
+use cpal::{BufferSize, Device, FromSample, Host, HostId, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
 use crate::audio_devices::device_info;
 pub use crate::audio_devices::DeviceInfo as InputDeviceInfo;
 use std::sync::Arc;
@@ -113,7 +113,7 @@ fn find_device(source: CaptureSource<'_>) -> Result<Device, String> {
 
 fn build_typed<T>(
     device: &Device,
-    config: SupportedStreamConfig,
+    config: StreamConfig,
     failed: Arc<AtomicBool>,
     mut on_samples: impl FnMut(&[f32], usize, u32) + Send + 'static,
 ) -> Result<Stream, String>
@@ -121,8 +121,8 @@ where
     T: SizedSample,
     f32: FromSample<T>,
 {
-    let channels = config.channels() as usize;
-    let rate = config.sample_rate();
+    let channels = config.channels as usize;
+    let rate = config.sample_rate;
     let err = move |error: cpal::Error| {
         if matches!(error.kind(), cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::HostUnavailable | cpal::ErrorKind::StreamInvalidated) {
             failed.store(true, Ordering::Release);
@@ -132,7 +132,7 @@ where
     let mut scratch = Vec::new();
     device
         .build_input_stream::<T, _, _>(
-            config.into(),
+            config,
             move |data: &[T], _| {
                 scratch.clear();
                 scratch.extend(data.iter().map(|sample| f32::from_sample(*sample)));
@@ -153,9 +153,15 @@ pub struct MicCapture {
 impl MicCapture {
     pub fn start(source: CaptureSource<'_>, on_samples: impl FnMut(&[f32], usize, u32) + Send + 'static) -> Result<Self, String> {
         let device = find_device(source)?;
-        let device_id = device.id().map_err(|error| error.to_string())?.to_string();
+        let device_id = device.id().map_err(|error| error.to_string())?;
         let config = device.default_input_config().map_err(|error| error.to_string())?;
         let format = config.sample_format();
+        let mut config = config.config();
+        if device_id.host() == HostId::PulseAudio {
+            // El tamaño predeterminado de PulseAudio/PipeWire acumula bloques
+            // demasiado grandes para el mezclador. Pide fragmentos de 20 ms.
+            config.buffer_size = BufferSize::Fixed(config.sample_rate.div_ceil(50));
+        }
         let failed = Arc::new(AtomicBool::new(false));
         let report_failure = failed.clone();
         let stream = match format {
@@ -172,7 +178,7 @@ impl MicCapture {
             other => return Err(format!("formato de micrófono no admitido: {other}")),
         }?;
         stream.play().map_err(|error| error.to_string())?;
-        Ok(Self { stream, device_id, failed })
+        Ok(Self { stream, device_id: device_id.to_string(), failed })
     }
 
     pub fn device_id(&self) -> &str {
