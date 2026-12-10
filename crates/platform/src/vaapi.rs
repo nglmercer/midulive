@@ -30,7 +30,7 @@ pub struct VaapiEncoder {
     native: native::Encoder,
     device: PathBuf,
     params: Params,
-    config_sent: bool,
+    last_config: Option<Vec<u8>>,
     pending: Vec<(EncodedFrame, u64)>,
 }
 
@@ -84,7 +84,7 @@ impl VaapiEncoder {
                         native,
                         device,
                         params,
-                        config_sent: false,
+                        last_config: None,
                         pending: Vec::new(),
                     });
                 }
@@ -160,7 +160,7 @@ impl VaapiEncoder {
             });
         self.native = replacement;
         self.params = params;
-        self.config_sent = false;
+        self.last_config = None;
         self.pending.extend(packets);
         Ok(())
     }
@@ -178,15 +178,66 @@ impl VaapiEncoder {
         let mut outputs = Vec::new();
         while let Some((bytes, pts, keyframe)) = self.native.receive()? {
             let pts = u64::try_from(pts).map_err(|_| "paquete VA-API sin PTS")?;
-            let frame = if self.params.hevc != 0 {
-                convert_hevc_annexb(bytes, keyframe, &mut self.config_sent)?
-            } else {
-                convert_h264_annexb(bytes, keyframe, &mut self.config_sent)?
-            };
+            let frame = packet_frame(
+                bytes,
+                keyframe,
+                self.params.hevc != 0,
+                &mut self.last_config,
+            )?;
             outputs.push((frame, pts));
         }
         Ok(outputs)
     }
+}
+
+// El driver puede pasar de compute a x264 en el mismo contexto. Reenvía
+// los parámetros del códec si cambian, incluso sin recrear la sesión.
+fn packet_frame(
+    bytes: &[u8],
+    keyframe: bool,
+    hevc: bool,
+    last_config: &mut Option<Vec<u8>>,
+) -> Result<EncodedFrame, String> {
+    let mut config_sent = false;
+    let mut frame = if hevc {
+        convert_hevc_annexb(bytes, keyframe, &mut config_sent)?
+    } else {
+        convert_h264_annexb(bytes, keyframe, &mut config_sent)?
+    };
+    if let Some(config) = frame.config.as_ref() {
+        if last_config.as_ref() == Some(config) {
+            frame.config = None;
+        } else {
+            *last_config = Some(config.clone());
+        }
+    }
+    Ok(frame)
+}
+
+#[cfg(test)]
+#[test]
+fn emits_changed_parameter_sets_without_repeating_the_same_configuration() {
+    let mut config = None;
+    let a = [
+        0, 0, 1, 0x67, 100, 0, 31, 0, 0, 1, 0x68, 1, 0, 0, 1, 0x65, 1,
+    ];
+    let mut b = a;
+    b[6] = 32;
+    let first = packet_frame(&a, true, false, &mut config)
+        .unwrap()
+        .config
+        .unwrap();
+    assert!(
+        packet_frame(&a, true, false, &mut config)
+            .unwrap()
+            .config
+            .is_none()
+    );
+    let second = packet_frame(&b, true, false, &mut config)
+        .unwrap()
+        .config
+        .unwrap();
+    assert_ne!(first, second);
 }
 
 #[cfg(midulive_vaapi)]
