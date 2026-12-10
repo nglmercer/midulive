@@ -22,6 +22,15 @@ const DELAY_BLOCKS: usize = 12;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 type MicBlock = [f32; BLOCK_FRAMES];
 
+fn model_assets_dir() -> Option<PathBuf> {
+    let app = if cfg!(target_os = "macos") {
+        "Midulive"
+    } else {
+        "midulive"
+    };
+    dirs::data_local_dir().map(|path| path.join(app).join("models/voice-isolator"))
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Status {
     #[default]
@@ -53,7 +62,13 @@ impl MicNoiseFilter {
             return;
         }
         self.enabled = enable.then(|| {
-            let model = std::env::var_os("MIDULIVE_VOICE_ISOLATOR_MODEL").map(PathBuf::from);
+            let model = std::env::var_os("MIDULIVE_VOICE_ISOLATOR_MODEL")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    model_assets_dir()
+                        .map(|path| path.join("model.onnx"))
+                        .filter(|path| path.is_file())
+                });
             let (onnx, status) = match model {
                 Some(model) => match Worker::start(model, self.process_lock.clone()) {
                     Ok(worker) => (Some(worker), Status::Starting),
