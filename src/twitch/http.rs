@@ -118,10 +118,27 @@ pub enum Body<'a> {
     None,
     Form(String),
     Json(&'a serde_json::Value),
+    Multipart { boundary: String, bytes: Vec<u8> },
 }
 
+pub struct Options<'a> {
+    pub user_agent: &'a str,
+    pub follow_redirects: bool,
+}
+
+const DEFAULT_OPTIONS: Options<'static> = Options {
+    user_agent: concat!("Midulive/", env!("CARGO_PKG_VERSION")),
+    follow_redirects: true,
+};
+
 pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Body) -> Result<Response> {
-    fetch(method, url, headers, body, MAX_RESPONSE, &mut |_, _| {})
+    request_with_options(method, url, headers, body, DEFAULT_OPTIONS)
+}
+
+pub fn request_with_options(
+    method: &str, url: &str, headers: &[(&str, &str)], body: Body, options: Options<'_>,
+) -> Result<Response> {
+    fetch(method, url, headers, body, MAX_RESPONSE, &mut |_, _| {}, options)
 }
 
 /// Descarga grande (p. ej. una versión nueva de la app) de hasta `max` bytes.
@@ -129,7 +146,7 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Body) ->
 /// de después de las redirecciones); `total` es `None` si el servidor no lo dice.
 #[cfg(target_os = "macos")]
 pub fn download_with_progress(url: &str, max: usize, progress: &mut dyn FnMut(usize, Option<usize>)) -> Result<Vec<u8>> {
-    let resp = fetch("GET", url, &[], Body::None, max, progress)?;
+    let resp = fetch("GET", url, &[], Body::None, max, progress, DEFAULT_OPTIONS)?;
     if !resp.ok() {
         bail!("{}", trf!("Descarga fallida ({}): {url}", "Download failed ({}): {url}", resp.status));
     }
@@ -143,11 +160,13 @@ fn fetch(
     body: Body,
     max: usize,
     progress: &mut dyn FnMut(usize, Option<usize>),
+    options: Options<'_>,
 ) -> Result<Response> {
     let (content_type, payload) = match body {
         Body::None => (None, Vec::new()),
-        Body::Form(text) => (Some("application/x-www-form-urlencoded"), text.into_bytes()),
-        Body::Json(value) => (Some("application/json"), serde_json::to_vec(value)?),
+        Body::Form(text) => (Some("application/x-www-form-urlencoded".into()), text.into_bytes()),
+        Body::Json(value) => (Some("application/json".into()), serde_json::to_vec(value)?),
+        Body::Multipart { boundary, bytes } => (Some(format!("multipart/form-data; boundary={boundary}")), bytes),
     };
     let origin_host = split_url(url)?.0.to_string();
     let mut current_url = url.to_string();
@@ -155,8 +174,8 @@ fn fetch(
         let (host, port, path) = split_url(&current_url)?;
         let same_host = host.eq_ignore_ascii_case(&origin_host);
         let mut head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Midulive/{}\r\nAccept: application/json\r\nConnection: close\r\n",
-            env!("CARGO_PKG_VERSION")
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {}\r\nAccept: application/json\r\nConnection: close\r\n",
+            options.user_agent
         );
         for (name, value) in headers {
             if !same_host && name.eq_ignore_ascii_case("authorization") {
@@ -166,7 +185,7 @@ fn fetch(
             let clean_val: String = value.chars().filter(|c| *c != '\r' && *c != '\n').collect();
             head.push_str(&format!("{clean_name}: {clean_val}\r\n"));
         }
-        if let Some(content_type) = content_type {
+        if let Some(content_type) = &content_type {
             head.push_str(&format!("Content-Type: {content_type}\r\n"));
         }
         if !payload.is_empty() || matches!(method, "POST" | "PATCH" | "PUT") {
@@ -215,7 +234,7 @@ fn fetch(
                 Err(e) => return Err(e).with_context(|| trf!("Error leyendo de {host}", "Error reading from {host}")),
             }
         };
-        if method == "GET"
+        if options.follow_redirects && method == "GET"
             && matches!(resp.status, 301 | 302 | 303 | 307 | 308)
             && let Some(loc) = location
         {

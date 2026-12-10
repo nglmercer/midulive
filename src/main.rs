@@ -12,6 +12,7 @@ mod engine;
 mod logging;
 mod obs_import;
 mod selftest;
+mod tiktok;
 mod twitch;
 #[cfg(target_os = "macos")]
 mod update;

@@ -637,22 +637,22 @@ impl RtmpClient {
     }
 
     fn wait_result(&mut self, txn: f64) -> Result<Vec<Amf>> {
-        self.wait_command(|cmd| {
+        self.wait_command(|cmd, key| {
             let name = cmd.first().and_then(Amf::as_str);
             let matches_txn = cmd.get(1).and_then(Amf::as_f64) == Some(txn);
             if matches_txn && name == Some("_error") {
-                bail!("{}", describe_status(cmd));
+                bail!("{}", describe_status(cmd, key));
             }
             Ok(matches_txn && name == Some("_result"))
         })
     }
 
     fn wait_publish_start(&mut self) -> Result<()> {
-        self.wait_command(|cmd| Ok(status_code(cmd) == Some("NetStream.Publish.Start")))?;
+        self.wait_command(|cmd, _| Ok(status_code(cmd) == Some("NetStream.Publish.Start")))?;
         Ok(())
     }
 
-    fn wait_command(&mut self, matches: impl Fn(&[Amf]) -> Result<bool>) -> Result<Vec<Amf>> {
+    fn wait_command(&mut self, matches: impl Fn(&[Amf], &str) -> Result<bool>) -> Result<Vec<Amf>> {
         let deadline = std::time::Instant::now() + IO_TIMEOUT * 2;
         loop {
             if std::time::Instant::now() >= deadline {
@@ -661,12 +661,12 @@ impl RtmpClient {
             let mut found = None;
             for msg in self.read_messages_blocking()? {
                 if let Some(cmd) = self.handle_control(&msg)? {
-                    let matched = matches(&cmd)?;
+                    let matched = matches(&cmd, &self.key)?;
                     if is_legacy_call_error(&cmd) {
-                        log::warn!("RTMP: error en releaseStream/FCPublish ignorado ({})", describe_status(&cmd));
+                        log::warn!("RTMP: error en releaseStream/FCPublish ignorado ({})", describe_status(&cmd, &self.key));
                         continue;
                     }
-                    check_fatal_status(&cmd)?;
+                    check_fatal_status(&cmd, &self.key)?;
                     if matched {
                         found = Some(cmd);
                     }
@@ -721,15 +721,15 @@ impl RtmpClient {
         // motivo real antes del cierre del socket (sin intentar responder por él).
         for msg in &pending {
             match msg.type_id {
-                20 => check_fatal_status(&amf_decode_all(&msg.payload))?,
-                17 if !msg.payload.is_empty() => check_fatal_status(&amf_decode_all(&msg.payload[1..]))?,
+                20 => check_fatal_status(&amf_decode_all(&msg.payload), &self.key)?,
+                17 if !msg.payload.is_empty() => check_fatal_status(&amf_decode_all(&msg.payload[1..]), &self.key)?,
                 _ => {}
             }
         }
         result?;
         for msg in pending {
             if let Some(cmd) = self.handle_control(&msg)? {
-                check_fatal_status(&cmd)?;
+                check_fatal_status(&cmd, &self.key)?;
             }
         }
         self.acknowledge_received()?;
@@ -791,11 +791,19 @@ fn status_code(cmd: &[Amf]) -> Option<&str> {
     status_info(cmd)?.get("code")?.as_str()
 }
 
-fn describe_status(cmd: &[Amf]) -> String {
+fn describe_status(cmd: &[Amf], key: &str) -> String {
     let info = status_info(cmd);
     let code = info.and_then(|i| i.get("code")).and_then(Amf::as_str).unwrap_or("error");
     let desc = info.and_then(|i| i.get("description")).and_then(Amf::as_str).unwrap_or("");
-    if desc.is_empty() { code.to_string() } else { format!("{code}: {desc}") }
+    let mut message = if desc.is_empty() { code.to_string() } else { format!("{code}: {desc}") };
+    // El servidor puede repetir la clave o quitarle los parámetros de consulta.
+    if !key.is_empty() {
+        message = message.replace(key, "[redacted]");
+        if let Some((base, _)) = key.split_once('?') && !base.is_empty() {
+            message = message.replace(base, "[redacted]");
+        }
+    }
+    message
 }
 
 /// `_error` en respuesta a releaseStream o FCPublish: son comandos heredados de
@@ -806,7 +814,7 @@ fn is_legacy_call_error(cmd: &[Amf]) -> bool {
         && cmd.get(1).and_then(Amf::as_f64).is_some_and(|txn| txn == RELEASE_STREAM_TXN || txn == FC_PUBLISH_TXN)
 }
 
-fn check_fatal_status(cmd: &[Amf]) -> Result<()> {
+fn check_fatal_status(cmd: &[Amf], key: &str) -> Result<()> {
     let name = cmd.first().and_then(Amf::as_str).unwrap_or("");
     if name == "close" {
         bail!("{}", tr("El servidor cerró el stream", "The server closed the stream"));
@@ -819,7 +827,7 @@ fn check_fatal_status(cmd: &[Amf]) -> Result<()> {
             .iter()
             .any(|needle| code.contains(needle));
     if fatal {
-        bail!("{}", describe_status(cmd));
+        bail!("{}", describe_status(cmd, key));
     }
     Ok(())
 }
@@ -1043,11 +1051,12 @@ mod tests {
             Amf::Object(vec![
                 ("level".into(), Amf::str("error")),
                 ("code".into(), Amf::str("NetStream.Publish.BadName")),
-                ("description".into(), Amf::str("bad key")),
+                ("description".into(), Amf::str("bad key live_secret and live_secret?token=secret")),
             ]),
         ];
-        let err = check_fatal_status(&cmd).unwrap_err().to_string();
+        let err = check_fatal_status(&cmd, "live_secret?token=secret").unwrap_err().to_string();
         assert!(err.contains("BadName") && err.contains("bad key"));
+        assert!(!err.contains("secret"));
         let ok = vec![
             Amf::str("onStatus"),
             Amf::Number(0.0),
@@ -1057,7 +1066,7 @@ mod tests {
                 ("code".into(), Amf::str("NetStream.Publish.Start")),
             ]),
         ];
-        assert!(check_fatal_status(&ok).is_ok());
+        assert!(check_fatal_status(&ok, "live_secret").is_ok());
         assert_eq!(status_code(&ok), Some("NetStream.Publish.Start"));
     }
 }

@@ -11,6 +11,7 @@ mod meters;
 mod settings;
 mod chat;
 mod live_panel;
+mod tiktok;
 mod twitch;
 #[cfg(target_os = "macos")]
 mod update;

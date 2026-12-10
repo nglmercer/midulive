@@ -29,10 +29,12 @@ macOS asks for camera, microphone and screen recording permission the first time
 | Twitch | **Connect to Twitch**, or Creator Dashboard → Settings → Stream | Up to 8500 kbps. Enhanced Broadcasting optional |
 | Kick | Dashboard → Settings → Stream URL & Key | Use the server URL Kick gives you |
 | Instagram | instagram.com → Create → Live video | Vertical. Audio is sent at 44.1 kHz, as Instagram requires |
-| TikTok | LIVE Studio / LIVE Producer | Needs RTMP access on your account; paste the server URL too |
+| TikTok | **Connect with TikTok** in Settings → Stream, or TikTok LIVE Producer | Automatic mode requires TikTok LIVE access through Streamlabs |
 | X | Media Studio → Producer → Sources | Requires Premium |
 
 The **Destinations** switches work mid-stream: turning one on joins it right away, turning one off asks first and the rest keep streaming. A destination that drops retries after 1, 2, 4 and 8 s, then every 10 s.
+
+For **TikTok**, expand its destination and select **Connect with TikTok**. Authorize in your browser, return to Midulive and turn the destination on. In **Automatic (Streamlabs)**, set the title, category and audience before starting. Midulive requests a temporary server and key when you go live. If your account has classic RTMP access, choose **Manual RTMP** and enter the server and key from TikTok LIVE Producer.
 
 ## Vertical canvas
 

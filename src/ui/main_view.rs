@@ -190,6 +190,7 @@ pub struct MainView {
     pub twitch: Entity<Twitch>,
     /// Sesión de YouTube: inicio de sesión y chat.
     pub youtube: Entity<YouTube>,
+    pub(super) tiktok: super::tiktok::TikTok,
     /// Versiones nuevas de la app: el botón «Actualizar» de la barra superior.
     #[cfg(target_os = "macos")]
     pub updater: Entity<Updater>,
@@ -325,6 +326,7 @@ impl MainView {
             chat,
             twitch,
             youtube,
+            tiktok: Default::default(),
             #[cfg(target_os = "macos")]
             updater,
             chat_highlight: None,
@@ -389,6 +391,9 @@ impl MainView {
             let filter_changed = std::mem::replace(&mut self.noise_filter_status, status) != status;
             changed || filter_changed
         };
+        if self.stats.streaming && !stats.streaming {
+            self.stop_tiktok(None, cx);
+        }
         self.stats = stats;
         self.running_countdowns = running;
         if self.save_failed.swap(false, std::sync::atomic::Ordering::AcqRel) {
@@ -528,7 +533,7 @@ impl MainView {
         let Some(dest) = self.config.destinations.iter().find(|d| d.id == id).cloned() else { return };
         let streaming = self.engine.is_streaming();
         if on {
-            if !dest.is_configured() {
+            if !self.config.destination_ready(&dest) {
                 // Sin clave no se puede activar: se abre su configuración, desplegada.
                 settings::open_destination(self, id, window, cx);
                 return;
@@ -537,6 +542,11 @@ impl MainView {
                 self.set_vertical_enabled(true, cx);
             }
             self.set_dest_flag(id, true);
+            if streaming && self.config.automatic_tiktok(&dest) {
+                self.start_tiktok(id, true, window, cx);
+                self.settings_changed(cx);
+                return;
+            }
             if streaming && let Err(error) = self.engine.add_destination(&dest, &self.config) {
                 self.set_dest_flag(id, false);
                 window.push_notification(
@@ -552,6 +562,7 @@ impl MainView {
         let sending: Vec<u64> = if streaming { self.engine.stats().dests.iter().map(|d| d.id).collect() } else { Vec::new() };
         if !sending.contains(&id) {
             self.set_dest_flag(id, false);
+            self.stop_tiktok(Some(id), cx);
             self.settings_changed(cx);
             return;
         }
@@ -581,6 +592,7 @@ impl MainView {
                     m.toggle_stream(window, cx);
                 } else {
                     m.engine.remove_destination(id);
+                    m.stop_tiktok(Some(id), cx);
                     m.stats = m.engine.stats();
                 }
                 m.settings_changed(cx);
@@ -590,9 +602,10 @@ impl MainView {
         .detach();
     }
 
-    fn set_dest_flag(&mut self, id: u64, enabled: bool) {
+    pub(super) fn set_dest_flag(&mut self, id: u64, enabled: bool) {
+        let ready = self.config.destinations.iter().find(|d| d.id == id).is_some_and(|d| self.config.destination_ready(d));
         if let Some(dest) = self.config.destinations.iter_mut().find(|d| d.id == id) {
-            dest.enabled = enabled && dest.is_configured();
+            dest.enabled = enabled && ready;
         }
     }
 
@@ -1417,8 +1430,14 @@ impl MainView {
     pub fn toggle_stream(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.engine.is_streaming() {
             self.engine.stop_stream();
+            self.stop_tiktok(None, cx);
             self.stats = self.engine.stats();
             self.viewers = Viewers::default();
+            cx.notify();
+            return;
+        }
+        if self.tiktok.preparing() {
+            self.stop_tiktok(None, cx);
             cx.notify();
             return;
         }
@@ -1445,14 +1464,29 @@ impl MainView {
 
     /// Inicia la emisión sin más comprobaciones.
     pub fn start_stream(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Err(error) = self.engine.start_stream(&self.config) {
+        if self.engine.is_streaming() || self.tiktok.preparing() {
+            return;
+        }
+        if let Some(dest) = self.config.destinations.iter().find(|d| d.enabled && self.config.automatic_tiktok(d)) {
+            self.start_tiktok(dest.id, false, window, cx);
+            return;
+        }
+        self.start_regular_stream(&self.config.clone(), window, cx);
+    }
+
+    pub(super) fn start_runtime_stream(&self, config: &Config, cx: &App) -> anyhow::Result<()> {
+        self.engine.start_stream(config)?;
+        self.youtube.read(cx).stream_started();
+        Ok(())
+    }
+
+    pub(super) fn start_regular_stream(&mut self, config: &Config, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(error) = self.start_runtime_stream(config, cx) {
             window.push_notification(
                 Notification::error(format!("{error:#}"))
                     .title(tr("No se pudo iniciar la transmisión", "Couldn't start streaming")),
                 cx,
             );
-        } else {
-            self.youtube.read(cx).stream_started();
         }
         self.stats = self.engine.stats();
         cx.notify();
@@ -1468,6 +1502,7 @@ impl MainView {
                 (Platform::YouTube, _, Some(account)) => {
                     account.live_page().or_else(|| Platform::YouTube.live_page().map(String::from))
                 }
+                (Platform::TikTok, _, _) if self.config.automatic_tiktok(dest) => Some(super::tiktok::LIVE_CENTER.into()),
                 (platform, _, _) => platform.live_page().map(String::from),
             };
             pages.extend(page.filter(|p| !pages.contains(p)));
@@ -1622,6 +1657,7 @@ impl Shell {
         let handle = window.window_handle();
         twitch.update(cx, |t, cx| t.start(twitch_account, handle, cx));
         youtube.update(cx, |y, cx| y.start(youtube_account, handle, cx));
+        main.update(cx, |m, cx| m.refresh_tiktok(cx));
         #[cfg(target_os = "macos")]
         {
             let updater = main.read(cx).updater.clone();
@@ -1666,11 +1702,7 @@ impl Shell {
                     .ok();
             });
         });
-        cx.on_app_quit(|shell, cx| {
-            let engine = shell.shutdown(cx);
-            cx.background_spawn(async move { engine.wait_for_outputs() })
-        })
-        .detach();
+        cx.on_app_quit(|shell, cx| shell.shutdown(cx)).detach();
 
         // Flags de depuración: --settings[=N], --stream, --record (se ejecutan tras abrir la ventana).
         let args: Vec<String> = std::env::args().collect();
@@ -1749,26 +1781,38 @@ impl Shell {
         .detach();
     }
 
-    fn shutdown(&mut self, cx: &mut Context<Self>) -> Engine {
+    fn shutdown(&mut self, cx: &mut Context<Self>) -> Task<()> {
         if self.close_state != CloseState::Stopping {
             self.close_state = CloseState::Stopping;
             // Los tokens renovados en segundo plano, antes del último guardado.
             let (twitch, youtube) = self.main.read_with(cx, |m, _| (m.twitch.clone(), m.youtube.clone()));
             twitch.update(cx, |t, cx| t.sync_tokens(cx));
             youtube.update(cx, |y, cx| y.sync_tokens(cx));
-            self.main.update(cx, |m, _| {
-                m.save_now();
+            self.main.update(cx, |m, cx| {
                 m.engine.shutdown();
+                m.shutdown_tiktok(cx);
+                m.save_now();
             });
         }
-        self.main.read(cx).engine.clone()
+        let main = self.main.read(cx);
+        let engine = main.engine.clone();
+        let closing = main.tiktok.closing_rooms();
+        let executor = cx.background_executor().clone();
+        cx.background_spawn(async move {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < deadline
+                && closing.iter().any(|done| !done.load(std::sync::atomic::Ordering::Acquire))
+            {
+                executor.timer(Duration::from_millis(50)).await;
+            }
+            engine.wait_for_outputs();
+        })
     }
 
     fn finish_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let engine = self.shutdown(cx);
+        let stopped = self.shutdown(cx);
         window.close_all_dialogs(cx);
         cx.notify();
-        let stopped = cx.background_spawn(async move { engine.wait_for_outputs() });
         window
             .spawn(cx, async move |cx| {
                 stopped.await;
@@ -3243,9 +3287,12 @@ pub fn preflight_problems(config: &Config, mic_live: bool, health: &[(u64, Frame
         }
     }
     for dest in config.destinations.iter().filter(|d| d.enabled) {
-        if dest.key.trim().is_empty() {
+        let automatic = config.automatic_tiktok(dest);
+        if automatic && config.tiktok.is_none() {
+            problems.push(tr("TikTok: conecta tu cuenta.", "TikTok: connect your account.").into());
+        } else if !automatic && dest.key.trim().is_empty() {
             problems.push(trf!("{}: falta la clave de emisión.", "{}: stream key missing.", dest.name));
-        } else if dest.server.trim().is_empty() {
+        } else if !automatic && dest.server.trim().is_empty() {
             problems.push(trf!("{}: falta la URL del servidor.", "{}: server URL missing.", dest.name));
         } else if config.dest_canvas(dest) == Canvas::Main
             && config.output.encoder.is_hevc()
@@ -3871,7 +3918,10 @@ impl Dock {
             ),
             Some((_, DestState::Failed(error))) => ("Error".into(), palette::live(), Some(error)),
             Some((_, DestState::Stopped)) => (tr("Detenido", "Stopped").into(), theme.muted_foreground, None),
-            None if !dest.is_configured() => {
+            None if !m.config.destination_ready(dest) && dest.platform == Platform::TikTok => {
+                (tr("Configurar TikTok", "Set up TikTok").into(), theme.muted_foreground, None)
+            }
+            None if !m.config.destination_ready(dest) => {
                 (tr("Falta la clave de emisión", "Stream key missing").into(), theme.muted_foreground, None)
             }
             None if hevc_unsupported && dest.enabled => {
@@ -3975,11 +4025,13 @@ impl Dock {
         let theme = cx.theme();
         let streaming = m.stats.streaming;
         let recording = m.stats.recording;
-        let active = m.config.destinations.iter().filter(|d| d.enabled && d.is_configured()).count();
+        let active = m.config.destinations.iter().filter(|d| d.enabled && m.config.destination_ready(d)).count();
         let stream = hold_button(
             "toggle-stream",
             if streaming { Icon::new(IconName::Square) } else { AppIcon::Radio.icon() },
-            if streaming { tr("Detener transmisión", "Stop streaming") } else { tr("Iniciar transmisión", "Start streaming") },
+            if streaming { tr("Detener transmisión", "Stop streaming") } else if m.tiktok.preparing() {
+                tr("Cancelar inicio", "Cancel start")
+            } else { tr("Iniciar transmisión", "Start streaming") },
             if streaming { palette::live() } else { palette::accent() },
             hold,
             dock,
@@ -4047,6 +4099,7 @@ impl Dock {
                     .text_xs()
                     .text_color(if self.hold_hint || active == 0 { palette::warn() } else { theme.muted_foreground })
                     .child(match active {
+                        _ if m.tiktok.preparing() => tr("Preparando TikTok LIVE…", "Preparing TikTok LIVE…").to_string(),
                         _ if self.hold_hint && streaming => tr("Mantén pulsado para detener", "Hold to stop").to_string(),
                         _ if self.hold_hint => tr("Mantén pulsado para iniciar", "Hold to start").to_string(),
                         0 => tr("Ningún destino activo", "No active destinations").to_string(),

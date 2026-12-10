@@ -296,7 +296,7 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn query_params(target: &str) -> Vec<(String, String)> {
+pub(crate) fn query_params(target: &str) -> Vec<(String, String)> {
     let query = target.split_once('?').map(|(_, q)| q).unwrap_or_default();
     query
         .split('&')

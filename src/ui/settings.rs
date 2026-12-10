@@ -39,6 +39,12 @@ pub struct SettingsView {
     record_dir: Entity<InputState>,
     /// Cliente OAuth de YouTube: Client ID y secreto.
     youtube_client: [Entity<InputState>; 2],
+    tiktok_title: Entity<InputState>,
+    tiktok_category: Entity<InputState>,
+    tiktok_category_results: Vec<crate::tiktok::Category>,
+    tiktok_search: u64,
+    tiktok_searching: bool,
+    tiktok_search_error: Option<&'static str>,
     /// Idioma de los textos de ejemplo de los campos (se puede cambiar con Ajustes abierto).
     english: bool,
     _subs: Vec<Subscription>,
@@ -291,6 +297,36 @@ impl SettingsView {
             }));
             state
         });
+        let tiktok_title = cx.new(|cx| InputState::new(window, cx)
+            .default_value(config.tiktok_settings.title.clone())
+            .placeholder("TikTok Live"));
+        let tiktok_category = cx.new(|cx| InputState::new(window, cx)
+            .default_value(config.tiktok_settings.category_name.clone())
+            .placeholder(tr("Buscar categorías", "Search categories")));
+        subs.push(cx.subscribe(&tiktok_title, |this: &mut Self, state, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let title = state.read(cx).value().to_string();
+                this.main.update(cx, |m, cx| {
+                    m.config.tiktok_settings.title = title;
+                    m.settings_changed(cx);
+                });
+            }
+        }));
+        subs.push(cx.subscribe(&tiktok_category, |this: &mut Self, state, event: &InputEvent, cx| {
+            if !matches!(event, InputEvent::Change) {
+                return;
+            }
+            let query = state.read(cx).value().trim().to_string();
+            if query == this.main.read(cx).config.tiktok_settings.category_name {
+                return;
+            }
+            this.main.update(cx, |m, cx| {
+                m.config.tiktok_settings.category_id.clear();
+                m.config.tiktok_settings.category_name.clear();
+                m.settings_changed(cx);
+            });
+            this.search_tiktok_categories(query, cx);
+        }));
         let mut this = Self {
             main,
             tab: 0,
@@ -300,6 +336,12 @@ impl SettingsView {
             vertical_bitrate,
             record_dir,
             youtube_client,
+            tiktok_title,
+            tiktok_category,
+            tiktok_category_results: Vec::new(),
+            tiktok_search: 0,
+            tiktok_searching: false,
+            tiktok_search_error: None,
             english: crate::i18n::is_english(),
             _subs: subs,
         };
@@ -325,14 +367,11 @@ impl SettingsView {
                 }
                 let value = state.read(cx).value().trim().to_string();
                 this.main.update(cx, |m, cx| {
-                    if let Some(dest) = m.config.destinations.iter_mut().find(|d| d.id == id) {
-                        set(dest, value);
-                        // Un destino sin clave o servidor no puede quedar activo.
-                        if !dest.is_configured() {
-                            dest.enabled = false;
-                        }
-                        m.settings_changed(cx);
-                    }
+                    let Some(dest) = m.config.destinations.iter_mut().find(|d| d.id == id) else { return };
+                    set(dest, value);
+                    let enabled = dest.enabled;
+                    m.set_dest_flag(id, enabled);
+                    m.settings_changed(cx);
                 });
             }));
             state
@@ -429,6 +468,56 @@ impl SettingsView {
             m.config.destinations.retain(|d| d.id != id);
             m.settings_changed(cx);
         });
+    }
+
+    fn search_tiktok_categories(&mut self, query: String, cx: &mut Context<Self>) {
+        self.tiktok_search += 1;
+        self.tiktok_category_results.clear();
+        self.tiktok_searching = false;
+        self.tiktok_search_error = None;
+        cx.notify();
+        let Some(account) = self.main.read(cx).config.tiktok.clone() else { return };
+        if query.chars().count() < 2 {
+            return;
+        }
+        self.tiktok_searching = true;
+        let sequence = self.tiktok_search;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
+            if !this.update(cx, |view, _| view.tiktok_search == sequence).unwrap_or(false) {
+                return;
+            }
+            let token = account.token.clone();
+            let job = super::tiktok::network(move || crate::tiktok::search_categories(&token, &query));
+            let result = job.recv().await.unwrap_or(Err(crate::tiktok::Error::Network));
+            this.update(cx, |view, cx| {
+                if view.tiktok_search != sequence {
+                    return;
+                }
+                view.tiktok_searching = false;
+                if view.main.read(cx).config.tiktok.as_ref() == Some(&account) {
+                    match result {
+                        Ok(categories) => view.tiktok_category_results = categories,
+                        Err(error) => view.tiktok_search_error = Some(error.message()),
+                    }
+                }
+                cx.notify();
+            }).ok();
+        }).detach();
+    }
+
+    fn pick_tiktok_category(&mut self, id: String, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.tiktok_search += 1;
+        self.tiktok_searching = false;
+        self.tiktok_search_error = None;
+        self.tiktok_category_results.clear();
+        self.main.update(cx, |m, cx| {
+            m.config.tiktok_settings.category_id = id;
+            m.config.tiktok_settings.category_name = name.clone();
+            m.settings_changed(cx);
+        });
+        self.tiktok_category.update(cx, |state, cx| state.set_value(name, window, cx));
+        cx.notify();
     }
 }
 
@@ -748,6 +837,48 @@ fn notice(text: &'static str, cx: &App) -> Div {
 }
 
 impl SettingsView {
+    fn tiktok_options(&self, cx: &mut Context<Self>) -> Div {
+        let main = &self.main;
+        let settings = &main.read(cx).config.tiktok_settings;
+        let adult_only = settings.adult_only;
+        let muted = cx.theme().muted_foreground;
+        let results = self.tiktok_category_results.iter().cloned().enumerate().map(|(index, category)| {
+            let label = category.full_name.clone();
+            Button::new(("tiktok-category-result", index)).small().outline().label(label)
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.pick_tiktok_category(category.game_mask_id.clone(), category.full_name.clone(), window, cx);
+                }))
+        }).collect::<Vec<_>>();
+        let browse = Button::new("tiktok-category-browse").small().outline()
+            .label(tr("Explorar", "Browse"))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.search_tiktok_categories("gaming".into(), cx)));
+        let other = Button::new("tiktok-category-other").small().outline()
+            .label(tr("Otra categoría", "Other category"))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.pick_tiktok_category(String::new(), tr("Otra categoría", "Other category").into(), window, cx);
+            }));
+        v_flex()
+            .gap_2()
+            .child(labeled(tr("Título", "Title"), Input::new(&self.tiktok_title).small(), cx))
+            .child(labeled(
+                tr("Categoría", "Category"),
+                h_flex().gap_2().child(div().flex_1().child(Input::new(&self.tiktok_category).small())).child(browse),
+                cx,
+            ))
+            .when(self.tiktok_searching, |el| el.child(div().text_xs().text_color(muted).child(tr("Buscando…", "Searching…"))))
+            .when_some(self.tiktok_search_error, |el, error| el.child(div().text_xs().text_color(palette::warn()).child(error)))
+            .child(v_flex().items_start().gap_1().children(results).child(other))
+            .child(
+                h_flex().gap_2()
+                    .child(Switch::new("tiktok-adult-only").small().checked(adult_only)
+                        .on_change(on(main, |m, value: &bool, _, cx| {
+                            m.config.tiktok_settings.adult_only = *value;
+                            m.settings_changed(cx);
+                        })))
+                    .child(div().text_sm().child(tr("Restringir a mayores de edad", "Restrict to adults"))),
+            )
+    }
+
     fn stream_tab(&self, cx: &mut Context<Self>) -> Div {
         let main = self.main.clone();
         let m = main.read(cx);
@@ -823,7 +954,7 @@ impl SettingsView {
         let inputs = self.dests.iter().find(|d| d.id == dest.id)?;
         let id = dest.id;
         let expanded = self.expanded == Some(id);
-        let configured = dest.is_configured();
+        let configured = self.main.read(cx).config.destination_ready(dest);
         let toggle = cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_dest(id, cx));
         let switch_changed = cx.listener(move |this, on: &bool, window, cx| {
             if configured {
@@ -835,8 +966,13 @@ impl SettingsView {
             }
         });
         let remove = cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_dest(id, cx));
-        let cx: &App = cx;
         let main = self.main.clone();
+        let linked_tiktok = dest.platform == Platform::TikTok
+            && main.read(cx).config.primary_destination(Platform::TikTok).is_some_and(|d| d.id == id);
+        let auto_tiktok = main.read(cx).config.automatic_tiktok(dest);
+        let tiktok_options = (expanded && auto_tiktok && main.read(cx).config.tiktok.is_some())
+            .then(|| self.tiktok_options(cx));
+        let cx: &App = cx;
         let m = main.read(cx);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
@@ -858,11 +994,21 @@ impl SettingsView {
             twitch.read(cx).user.as_ref().map(|u| u.display_name.clone())
         } else if linked_youtube {
             youtube.read(cx).channel.as_ref().map(|c| c.title.clone())
+        } else if linked_tiktok {
+            m.config.tiktok.as_ref().map(|account| account.username.clone())
         } else {
             None
         };
         let title = if named { dest.name.clone() } else { dest.platform.label().to_string() };
-        let (status, status_color) = dest_status(dest, cx);
+        let (status, status_color) = if auto_tiktok {
+            if configured {
+                (tr("Vinculado", "Connected"), palette::ok())
+            } else {
+                (tr("Conectar cuenta", "Connect account"), palette::warn())
+            }
+        } else {
+            dest_status(dest, cx)
+        };
         // Las esquinas de la tarjeta (radio menos su borde) recortan el fondo al pasar el ratón.
         let radius = theme.radius_lg - px(1.);
         let header = h_flex()
@@ -930,9 +1076,13 @@ impl SettingsView {
                     ))
                 })
                 .when(linked_youtube, |el| el.child(super::youtube::settings_block(&youtube, &main, cx)))
+                .when(linked_tiktok, |el| el.child(super::tiktok::settings_block(&main, cx)))
+                .when_some(tiktok_options, |el, options| el.child(options))
                 .when(named, |el| el.child(labeled(tr("Nombre", "Name"), Input::new(&inputs.name).small(), cx)))
-                .child(labeled(tr("Servidor", "Server"), Input::new(&inputs.server).small(), cx))
-                .when(!key_from_account, |el| {
+                .when(!auto_tiktok, |el| el.child(labeled(tr("Servidor", "Server"), div()
+                    .debug_selector(move || format!("settings-dest-server-{ix}"))
+                    .child(Input::new(&inputs.server).small()), cx)))
+                .when(!key_from_account && !auto_tiktok, |el| {
                     el.child(labeled(tr("Clave de emisión", "Stream key"), Input::new(&inputs.key).small().mask_toggle(), cx))
                         .child(
                             h_flex()

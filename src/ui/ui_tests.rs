@@ -903,6 +903,32 @@ fn renders_twitch_enhanced_settings(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn tiktok_settings_offer_login_and_hide_manual_inputs_in_automatic_mode(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    let (id, index) = main.read_with(cx, |m, _| {
+        let (index, dest) = m.config.destinations.iter().enumerate().find(|(_, d)| d.platform == Platform::TikTok).unwrap();
+        (dest.id, index)
+    });
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| settings::open_destination(m, id, window, cx));
+        frame(window, cx);
+    }).unwrap();
+    let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let server_selector = format!("settings-dest-server-{index}").leak();
+    assert!(cx.debug_bounds("tiktok-connect").is_some());
+    assert!(cx.debug_bounds(server_selector).is_some());
+
+    main.update(&mut cx, |m, cx| {
+        m.config.tiktok_settings.mode = crate::tiktok::Mode::Streamlabs;
+        cx.notify();
+    });
+    cx.update(|window, cx| frame(window, cx));
+    assert!(cx.debug_bounds("tiktok-connect").is_some());
+    assert!(cx.debug_bounds(server_selector).is_none());
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
 fn youtube_client_is_set_from_settings(cx: &mut TestAppContext) {
     let (handle, main) = open(cx);
     cx.update_window(handle, |_, window, cx| {

@@ -1666,6 +1666,9 @@ pub struct Config {
     pub twitch: Option<TwitchAccount>,
     /// Canal de YouTube conectado con «Conectar con YouTube».
     pub youtube: Option<YouTubeAccount>,
+    pub tiktok: Option<crate::tiktok::Account>,
+    pub tiktok_settings: crate::tiktok::Settings,
+    pub tiktok_pending_end: Vec<crate::tiktok::PendingEnd>,
     /// Cliente OAuth de Google con el que se inicia sesión en YouTube.
     pub youtube_client: YouTubeClient,
     /// Botones extra del ratón asignados en Ajustes → Ratón. Funcionan aunque
@@ -1790,6 +1793,9 @@ impl Default for Config {
             ui: UiSettings::default(),
             twitch: None,
             youtube: None,
+            tiktok: None,
+            tiktok_settings: Default::default(),
+            tiktok_pending_end: Vec::new(),
             youtube_client: YouTubeClient::default(),
             mouse_buttons: Vec::new(),
             hide_notifications: true,
@@ -2059,6 +2065,16 @@ impl Config {
     /// Lienzo que recibe un destino: con el vertical desactivado, todos el principal.
     /// Destino principal de una plataforma, al que se vincula su cuenta: el
     /// primero en horizontal o, si no hay, el primero.
+    pub fn automatic_tiktok(&self, dest: &Destination) -> bool {
+        self.tiktok_settings.mode == crate::tiktok::Mode::Streamlabs
+            && dest.platform == Platform::TikTok
+            && self.primary_destination(Platform::TikTok).is_some_and(|primary| primary.id == dest.id)
+    }
+
+    pub fn destination_ready(&self, dest: &Destination) -> bool {
+        if self.automatic_tiktok(dest) { self.tiktok.is_some() } else { dest.is_configured() }
+    }
+
     pub fn primary_destination(&self, platform: Platform) -> Option<&Destination> {
         let mut of_platform = self.destinations.iter().filter(|d| d.platform == platform);
         let first = of_platform.clone().next();
@@ -2094,7 +2110,7 @@ impl Config {
     pub fn stream_bitrate(&self, canvas: Canvas) -> u32 {
         self.destinations
             .iter()
-            .filter(|d| d.enabled && d.is_configured() && !d.uses_enhanced(self) && self.dest_canvas(d) == canvas)
+            .filter(|d| d.enabled && self.destination_ready(d) && !d.uses_enhanced(self) && self.dest_canvas(d) == canvas)
             .map(|d| d.platform.max_bitrate_kbps())
             .fold(self.canvas_bitrate(canvas), u32::min)
     }
