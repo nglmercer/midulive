@@ -1388,9 +1388,11 @@ impl Engine {
             }).unwrap_or_default()
         };
         for (hub, encoder) in hubs {
-            if hub.recorder.read().is_some() {
-                // Vulkan Video solapa varias codificaciones: vaciarlas antes de
-                // cerrar el grabador o los últimos frames no llegarían al archivo.
+            let recording = hub.recorder.read().is_some();
+            let shared_with_stream = hub.broadcaster.read().is_some();
+            if recording && !shared_with_stream {
+                // Drena los frames pendientes antes de cerrar el grabador. Si
+                // el directo comparte el encoder, debe seguir aceptando frames.
                 encoder.flush();
             }
             if let Some(r) = hub.recorder.write().take() {
