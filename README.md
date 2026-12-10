@@ -75,18 +75,16 @@ Signing in to Twitch or YouTube needs your own app credentials in `.env.local`: 
 
 ### Microphone noise reduction
 
-Run `forge run --features noise-filter` and turn on **Noise reduction** in **Settings → Audio**.
-The switch applies to the microphone and defaults to off. The filter uses the Rust implementation of [RNNoise](https://github.com/nglmercer/nnnoiseless) by default.
+Run `forge run` and turn on **Noise reduction** in **Settings → Audio**. Midulive saves the microphone-only switch in your profile. The filter uses the Rust implementation of [RNNoise](https://github.com/nglmercer/nnnoiseless) when the optional Inworld model is absent.
 
-To try Inworld Voice Isolator, download the [streaming ONNX model](https://huggingface.co/moonbox-dev/voice-isolator-realtime-ONNX/blob/8035e2f264016717b8d10538780fd1e966749d90/fp16/model.onnx) and install a native [ONNX Runtime shared library](https://github.com/microsoft/onnxruntime/releases) with API 24 or later.
+Midulive discovers the [Inworld streaming model](https://huggingface.co/moonbox-dev/voice-isolator-realtime-ONNX/tree/8035e2f264016717b8d10538780fd1e966749d90/fp16) as `model.onnx` in its local data directory.
 
-```sh
-MIDULIVE_VOICE_ISOLATOR_MODEL=/path/to/model.onnx \
-ORT_DYLIB_PATH=/path/to/libonnxruntime.so \
-forge run --features noise-filter
-```
+| Platform | Default model directory | [ONNX Runtime](https://github.com/microsoft/onnxruntime/releases) library |
+| --- | --- | --- |
+| Linux | `~/.local/share/midulive/models/voice-isolator/` | `libonnxruntime.so` |
+| macOS | `~/Library/Application Support/Midulive/models/voice-isolator/` | `libonnxruntime.dylib` |
 
-On macOS, use the path to `libonnxruntime.dylib`. Midulive loads the model locally in a separate CPU process. It uses RNNoise while loading, if the model misses the real-time deadline, or if the model cannot start. Audio settings show the active filter. The Inworld path adds about 256 ms to the microphone when active.
+Place the library (ONNX Runtime API 24 or later) next to the model. Midulive loads it in a separate CPU process and uses RNNoise while loading, if the model misses its real-time deadline, or if loading fails. Audio settings show the active filter. When active, Inworld adds about 256 ms of microphone latency.
 
 ## Thanks
 

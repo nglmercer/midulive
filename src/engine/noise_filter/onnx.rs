@@ -7,7 +7,7 @@ use ort::session::{Session, SessionInputValue, builder::GraphOptimizationLevel};
 use ort::value::{DynValue, Tensor};
 use rustfft::{Fft, FftPlanner, num_complex::Complex32};
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const FFT: usize = 2048;
@@ -125,13 +125,19 @@ pub(super) struct Isolator {
 
 impl Isolator {
     pub fn new(model: &Path) -> Result<Self> {
-        let library = std::env::var_os("ORT_DYLIB_PATH").unwrap_or_else(|| {
-            if cfg!(target_os = "macos") {
-                "libonnxruntime.dylib".into()
-            } else {
-                "libonnxruntime.so".into()
-            }
-        });
+        let library_name = if cfg!(target_os = "macos") {
+            "libonnxruntime.dylib"
+        } else {
+            "libonnxruntime.so"
+        };
+        let library = std::env::var_os("ORT_DYLIB_PATH")
+            .map(PathBuf::from)
+            .or_else(|| {
+                super::model_assets_dir()
+                    .map(|path| path.join(library_name))
+                    .filter(|path| path.is_file())
+            })
+            .unwrap_or_else(|| PathBuf::from(library_name));
         let env = ort::init_from(library)?.build()?;
         let session = Session::builder(&env)?
             .with_execution_providers([CPU::default().with_arena_allocator(false).build()])

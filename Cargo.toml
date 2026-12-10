@@ -6,6 +6,7 @@ license = "GPL-3.0-only"
 publish = false
 
 [features]
+default = ["noise-filter"]
 noise-filter = ["dep:nnnoiseless", "dep:ort", "dep:rustfft", "rustix/process"]
 
 [dependencies]
