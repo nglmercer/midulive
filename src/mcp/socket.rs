@@ -1,6 +1,6 @@
 //! Puente Unix privado entre el proceso stdio y la app abierta.
 
-use super::{ToolResult, read_request, tools::Command};
+use super::{Access, ToolResult, read_request, tools::Command};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -10,8 +10,9 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const SETUP_HINT: &str = "Open Midulive with --enable-mcp on the same profile.";
+const SETUP_HINT: &str = "Open Midulive on the same profile with local capture enabled or --enable-mcp.";
 const SOCKET_NAME: &str = "control.sock";
+const CAPTURE_ON_START: &str = "capture-on-start";
 
 pub(crate) struct Request {
     pub(crate) command: Command,
@@ -20,6 +21,16 @@ pub(crate) struct Request {
 
 fn socket_dir() -> PathBuf {
     crate::config::Config::path().with_file_name("mcp")
+}
+
+pub(crate) fn capture_on_start() -> bool {
+    capture_enabled(&socket_dir())
+}
+
+fn capture_enabled(dir: &Path) -> bool {
+    fs::symlink_metadata(dir)
+        .is_ok_and(|m| m.is_dir() && m.permissions().mode() & 0o077 == 0)
+        && fs::symlink_metadata(dir.join(CAPTURE_ON_START)).is_ok_and(|m| m.is_file())
 }
 
 pub(super) fn call(name: &str, arguments: &Value) -> ToolResult {
@@ -35,7 +46,7 @@ fn call_app(socket: &Path, name: &str, arguments: &Value) -> Result<ToolResult> 
     serde_json::from_reader(BufReader::new(stream)).context("Could not read Midulive's reply")
 }
 
-pub(crate) fn listen() -> Result<async_channel::Receiver<Request>> {
+pub(crate) fn listen(access: Access) -> Result<async_channel::Receiver<Request>> {
     let (listener, lock) = bind(&socket_dir())?;
     let (tx, rx) = async_channel::bounded(1);
     std::thread::Builder::new()
@@ -45,7 +56,7 @@ pub(crate) fn listen() -> Result<async_channel::Receiver<Request>> {
             for stream in listener.incoming() {
                 let result = stream
                     .map_err(anyhow::Error::from)
-                    .and_then(|stream| serve_call(stream, &tx));
+                    .and_then(|stream| serve_call(stream, &tx, access));
                 if tx.is_closed() {
                     break;
                 }
@@ -86,17 +97,24 @@ fn bind(dir: &Path) -> Result<(UnixListener, File)> {
     Ok((UnixListener::bind(socket)?, lock))
 }
 
-fn serve_call(mut stream: UnixStream, tx: &async_channel::Sender<Request>) -> Result<()> {
+fn serve_call(
+    mut stream: UnixStream,
+    tx: &async_channel::Sender<Request>,
+    access: Access,
+) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     let mut line = String::new();
     if read_request(&mut BufReader::new(&stream), &mut line)? {
         let result = match serde_json::from_str(&line) {
-            Ok(command) => {
+            Ok(command)
+                if access == Access::Full || matches!(command, Command::CaptureCanvas { .. }) =>
+            {
                 let (reply, response) = std::sync::mpsc::channel();
                 tx.send_blocking(Request { command, reply })?;
                 response.recv()?
             }
+            Ok(_) => Err("This Midulive profile only allows canvas capture".into()),
             Err(error) => Err(format!("Invalid tool arguments: {error}")),
         };
         serde_json::to_writer(&mut stream, &result)?;
@@ -110,6 +128,32 @@ mod tests {
     use crate::mcp::{ToolOutput, handle, tools::CanvasName};
 
     #[test]
+    fn capture_on_start_requires_a_private_profile_and_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let private = root.path().join("mcp");
+        assert!(!capture_enabled(&private));
+        DirBuilder::new().mode(0o700).create(&private).unwrap();
+        assert!(!capture_enabled(&private));
+        File::create(private.join(CAPTURE_ON_START)).unwrap();
+        assert!(capture_enabled(&private));
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!capture_enabled(&private));
+    }
+
+    #[test]
+    fn capture_socket_rejects_writes_even_without_the_stdio_filter() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let (tx, rx) = async_channel::bounded(1);
+        let app = std::thread::spawn(move || serve_call(server, &tx, Access::Capture));
+        let mut client = client;
+        writeln!(client, "{}", json!({"name":"set_scene","arguments":{"scene_id":"15"}})).unwrap();
+        let result: ToolResult = serde_json::from_reader(client).unwrap();
+        assert!(matches!(result, Err(e) if e.contains("only allows canvas capture")));
+        app.join().unwrap().unwrap();
+        assert!(rx.is_empty());
+    }
+
+    #[test]
     fn stdio_dispatches_a_tool_through_the_private_socket() {
         let dir = tempfile::tempdir().unwrap();
         let private = dir.path().join("mcp");
@@ -119,7 +163,7 @@ mod tests {
         let (tx, rx) = async_channel::bounded(1);
         let server = std::thread::spawn(move || {
             for stream in listener.incoming().take(3) {
-                serve_call(stream.unwrap(), &tx).unwrap();
+                serve_call(stream.unwrap(), &tx, Access::Full).unwrap();
             }
             drop(lock);
         });

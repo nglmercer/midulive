@@ -3,7 +3,7 @@
 mod socket;
 pub(crate) mod tools;
 
-pub(crate) use socket::{Request, listen};
+pub(crate) use socket::{Request, capture_on_start, listen};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,18 @@ use tools::DEFINITIONS;
 
 const PROTOCOL_VERSION: &str = "2025-11-25";
 const MAX_REQUEST: u64 = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Access {
+    Capture,
+    Full,
+}
+
+impl Access {
+    fn allows(self, name: &str) -> bool {
+        self == Self::Full || name == "capture_canvas"
+    }
+}
 
 // Las respuestas JSON conservan su formato en el socket privado.
 #[derive(Deserialize, Serialize)]
@@ -33,7 +45,16 @@ fn rpc_error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
+#[cfg(test)]
 fn handle(line: &str, call: impl FnOnce(&str, &Value) -> ToolResult) -> Option<Value> {
+    handle_with_access(line, Access::Full, call)
+}
+
+fn handle_with_access(
+    line: &str,
+    access: Access,
+    call: impl FnOnce(&str, &Value) -> ToolResult,
+) -> Option<Value> {
     let Ok(message) = serde_json::from_str::<Value>(line) else {
         return Some(rpc_error(&Value::Null, -32700, "Parse error"));
     };
@@ -62,7 +83,12 @@ fn handle(line: &str, call: impl FnOnce(&str, &Value) -> ToolResult) -> Option<V
             })
         }
         "ping" => json!({}),
-        "tools/list" => json!({"tools":*DEFINITIONS}),
+        "tools/list" => {
+            let tools: Vec<_> = DEFINITIONS.iter()
+                .filter(|tool| tool["name"].as_str().is_some_and(|name| access.allows(name)))
+                .collect();
+            json!({"tools":tools})
+        }
         "tools/call" => {
             let arguments = params
                 .get("arguments")
@@ -75,7 +101,7 @@ fn handle(line: &str, call: impl FnOnce(&str, &Value) -> ToolResult) -> Option<V
                     "Expected a tool name and an arguments object",
                 ));
             };
-            if !DEFINITIONS.iter().any(|tool| tool["name"] == name) {
+            if !access.allows(name) || !DEFINITIONS.iter().any(|tool| tool["name"] == name) {
                 return Some(rpc_error(id, -32602, "Unknown tool"));
             }
             match call(name, &arguments) {
@@ -103,12 +129,12 @@ fn handle(line: &str, call: impl FnOnce(&str, &Value) -> ToolResult) -> Option<V
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
 
-pub fn run_stdio() -> Result<()> {
+pub(crate) fn run_stdio(access: Access) -> Result<()> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut line = String::new();
     while read_request(&mut input, &mut line)? {
-        if let Some(response) = handle(&line, socket::call) {
+        if let Some(response) = handle_with_access(&line, access, socket::call) {
             writeln!(output, "{response}")?;
             output.flush()?;
         }
@@ -131,6 +157,25 @@ fn read_request(input: &mut impl BufRead, line: &mut String) -> io::Result<bool>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_only_stdio_advertises_only_capture_and_rejects_edits() {
+        let no_call = |_: &str, _: &Value| panic!("unexpected app call");
+        let list = handle_with_access(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            Access::Capture,
+            no_call,
+        ).unwrap();
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "capture_canvas");
+        let edit = handle_with_access(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"set_scene","arguments":{"scene_id":"1"}}}"#,
+            Access::Capture,
+            no_call,
+        ).unwrap();
+        assert_eq!(edit["error"]["code"], -32602);
+    }
 
     #[test]
     fn initializes_and_lists_tools_without_an_app_connection() {

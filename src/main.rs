@@ -21,8 +21,13 @@ mod youtube;
 mod ui;
 
 fn main() {
-    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--mcp") {
-        if let Err(error) = mcp::run_stdio() {
+    let access = match std::env::args_os().nth(1).as_deref().and_then(|arg| arg.to_str()) {
+        Some("--mcp") => Some(mcp::Access::Full),
+        Some("--mcp-capture") => Some(mcp::Access::Capture),
+        _ => None,
+    };
+    if let Some(access) = access {
+        if let Err(error) = mcp::run_stdio(access) {
             eprintln!("Midulive MCP: {error:#}");
             std::process::exit(1);
         }

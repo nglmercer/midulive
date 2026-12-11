@@ -18,6 +18,25 @@ forge test                   # tests, including UI tests in a headless window (r
 
 ## Experimental local MCP
 
+### Capture-only startup
+
+On Linux, opt in for your local profile without adding any launch flags:
+
+```sh
+profile="${MIDULIVE_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/midulive}"
+install -d -m 700 "$profile/mcp"
+touch "$profile/mcp/capture-on-start"
+codex mcp add midulive-capture -- "$PWD/target/debug/midulive" --mcp-capture
+```
+
+Reopen Midulive when it is not streaming or recording. Only `capture_canvas`
+is available over the private Unix socket in this mode; nothing is captured
+until requested. To turn it off, remove `"$profile/mcp/capture-on-start"` and
+reopen Midulive. Use the same profile for Midulive and the Codex connector.
+Without the marker, existing app launches are unchanged.
+
+### Full scene control (explicit opt-in)
+
 When you are ready to switch builds, close the current Midulive instance and open the experimental build with `--enable-mcp`. From the repository directory on Linux or macOS:
 
 ```sh

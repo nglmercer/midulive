@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::Path;
 
-pub(super) fn start(cx: &mut Context<MainView>) {
-    let requests = match mcp::listen() {
+pub(super) fn start(cx: &mut Context<MainView>, access: mcp::Access) {
+    let requests = match mcp::listen(access) {
         Ok(requests) => requests,
         Err(error) => {
             log::warn!("No se pudo habilitar MCP: {error:#}");

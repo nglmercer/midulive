@@ -1661,8 +1661,16 @@ impl Shell {
     pub fn new(config: Config, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (engine, preview_rx) = Engine::new(&config);
         let main = cx.new(|cx| MainView::new(config, engine.clone(), cx));
-        if std::env::args_os().any(|arg| arg == "--enable-mcp") {
-            main.update(cx, |_, cx| mcp::start(cx));
+        let full_mcp = std::env::args_os().any(|arg| arg == "--enable-mcp");
+        let access = if full_mcp {
+            Some(crate::mcp::Access::Full)
+        } else if crate::mcp::capture_on_start() {
+            Some(crate::mcp::Access::Capture)
+        } else {
+            None
+        };
+        if let Some(access) = access {
+            main.update(cx, |_, cx| mcp::start(cx, access));
         }
         let top = cx.new(|cx| TopBar::new(main.clone(), cx));
         let meters = cx.new(|cx| Meters::new(engine.clone(), cx));
