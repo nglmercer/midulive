@@ -4,11 +4,26 @@
 //! RGBA y usa el crate `image` (Rust puro) para el PNG de diagnóstico/selftest.
 
 use crate::cv::{PIXEL_FORMAT_32BGRA, PIXEL_FORMAT_NV12_FULL_RANGE, PixelBuffer};
+use image::ImageEncoder as _;
 
 pub fn write_png(frame: &PixelBuffer, path: &str) -> Result<(), String> {
     if path.is_empty() {
         return Err("ruta vacía".into());
     }
+    image::save_buffer(
+        path, &rgba_pixels(frame)?, frame.width() as u32, frame.height() as u32, image::ColorType::Rgba8,
+    ).map_err(|e| e.to_string())
+}
+
+pub fn png_bytes(frame: &PixelBuffer) -> Result<Vec<u8>, String> {
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(&rgba_pixels(frame)?, frame.width() as u32, frame.height() as u32, image::ExtendedColorType::Rgba8)
+        .map_err(|e| e.to_string())?;
+    Ok(png)
+}
+
+fn rgba_pixels(frame: &PixelBuffer) -> Result<Vec<u8>, String> {
     let (width, height) = (frame.width(), frame.height());
     if width == 0 || height == 0 {
         return Err("frame vacío".into());
@@ -58,5 +73,5 @@ pub fn write_png(frame: &PixelBuffer, path: &str) -> Result<(), String> {
     } else {
         return Err("formato de frame no admitido".into());
     }
-    image::save_buffer(path, &rgba, width as u32, height as u32, image::ColorType::Rgba8).map_err(|e| e.to_string())
+    Ok(rgba)
 }

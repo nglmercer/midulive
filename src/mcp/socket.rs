@@ -107,7 +107,7 @@ fn serve_call(mut stream: UnixStream, tx: &async_channel::Sender<Request>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcp::handle;
+    use crate::mcp::{ToolOutput, handle, tools::CanvasName};
 
     #[test]
     fn stdio_dispatches_a_tool_through_the_private_socket() {
@@ -118,7 +118,7 @@ mod tests {
         assert!(bind(&private).is_err());
         let (tx, rx) = async_channel::bounded(1);
         let server = std::thread::spawn(move || {
-            for stream in listener.incoming().take(2) {
+            for stream in listener.incoming().take(3) {
                 serve_call(stream.unwrap(), &tx).unwrap();
             }
             drop(lock);
@@ -131,7 +131,23 @@ mod tests {
             assert_eq!(scene_id, "15");
             request
                 .reply
-                .send(Ok(json!({"active_scene_id":"15"})))
+                .send(Ok(ToolOutput::Json(json!({"active_scene_id":"15"}))))
+                .unwrap();
+            let request = rx.recv_blocking().unwrap();
+            assert!(matches!(
+                request.command,
+                Command::CaptureCanvas {
+                    canvas: CanvasName::Vertical
+                }
+            ));
+            request
+                .reply
+                .send(Ok(ToolOutput::Png {
+                    png_base64: "iVBORw0KGgo=".into(),
+                    width: 540,
+                    height: 960,
+                    canvas: "vertical".into(),
+                }))
                 .unwrap();
         });
         let invalid = handle(
@@ -148,6 +164,19 @@ mod tests {
         assert_eq!(
             response["result"]["content"][0]["text"],
             r#"{"active_scene_id":"15"}"#
+        );
+        let image = handle(
+            r#"{"jsonrpc":"2.0","id":"capture","method":"tools/call","params":{"name":"capture_canvas","arguments":{"canvas":"vertical"}}}"#,
+            |name, args| call_app(&socket, name, args).unwrap(),
+        ).unwrap();
+        let content = &image["result"]["content"];
+        assert_eq!(
+            content[0],
+            json!({"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"})
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(content[1]["text"].as_str().unwrap()).unwrap(),
+            json!({"canvas":"vertical","width":540,"height":960})
         );
         server.join().unwrap();
         app.join().unwrap();

@@ -2,13 +2,14 @@
 
 use super::MainView;
 use crate::config::{Canvas, Config, Scene, Source, SourceKind};
-use crate::engine::{DestState, Stats};
+use crate::engine::{DestState, Engine, Stats};
 use crate::mcp::tools::{
     CanvasName, Command, Content, LayoutPatch, MAX_LAYOUT, MAX_RGB, MAX_TEXT_CHARS, MIN_POSITION,
     MIN_SIZE, SourceUpdate,
 };
 use crate::{engine::devices, mcp};
 use anyhow::{Context as _, Result, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui_kit::{AppContext as _, Context};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -25,18 +26,46 @@ pub(super) fn start(cx: &mut Context<MainView>) {
     cx.spawn(async move |main, cx| {
         while let Ok(mcp::Request { command, reply }) = requests.recv().await {
             let result = match command {
-                Command::ListCameras {} => Ok(cx.background_spawn(async { cameras() }).await),
+                Command::ListCameras {} => Ok(mcp::ToolOutput::Json(
+                    cx.background_spawn(async { cameras() }).await,
+                )),
+                Command::CaptureCanvas { canvas } => match main.update(cx, |m, _| m.engine.clone())
+                {
+                    Ok(engine) => {
+                        cx.background_spawn(async move { capture_canvas(&engine, canvas) })
+                            .await
+                    }
+                    Err(error) => Err(error),
+                },
                 command => {
                     let command = cx
                         .background_spawn(async move { validate_content(command) })
                         .await;
-                    command.and_then(|command| main.update(cx, |m, cx| command.apply(m, cx))?)
+                    command
+                        .and_then(|command| main.update(cx, |m, cx| command.apply(m, cx))?)
+                        .map(mcp::ToolOutput::Json)
                 }
             };
             let _ = reply.send(result.map_err(|error| format!("{error:#}")));
         }
     })
     .detach();
+}
+
+fn capture_canvas(engine: &Engine, canvas: CanvasName) -> Result<mcp::ToolOutput> {
+    let (canvas, label) = match canvas {
+        CanvasName::Main => (Canvas::Main, "main"),
+        CanvasName::Vertical => (Canvas::Vertical, "vertical"),
+    };
+    let frame = engine.capture_preview(canvas)?;
+    let png = platform::ci::png_bytes(&frame)
+        .map_err(|error| anyhow::anyhow!("Could not encode the canvas image: {error}"))?;
+    Ok(mcp::ToolOutput::Png {
+        png_base64: STANDARD.encode(png),
+        width: frame.width(),
+        height: frame.height(),
+        canvas: label.into(),
+    })
 }
 
 impl Command {
@@ -61,6 +90,7 @@ impl Command {
             Self::GetState {} => Ok(state(config)),
             Self::GetInfo {} => Ok(info(main, &main.engine.output_stats())),
             Self::ListCameras {} => unreachable!("camera listing runs in the background"),
+            Self::CaptureCanvas { .. } => unreachable!("canvas capture runs in the background"),
             Self::RevertChanges {} => {
                 ensure!(
                     can_revert(main),
@@ -441,6 +471,72 @@ fn cameras() -> Value {
 mod tests {
     use super::*;
     use gpui_kit::TestAppContext;
+
+    #[test]
+    fn captures_a_fresh_native_frame_of_the_hidden_vertical_canvas() {
+        use std::time::Duration;
+
+        let mut config = Config::default();
+        config.audio.mic_enabled = false;
+        config.audio.system_enabled = false;
+        config.vertical.enabled = true;
+        config.vertical.width = 90;
+        config.vertical.height = 160;
+        let source = config.new_source("Fill", SourceKind::Color { rgb: 0x00ff00 });
+        config.active_scene_mut().sources.push(source);
+        let (engine, _) = Engine::new(&config);
+        while engine.preview_visible() {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let before = capture_canvas(&engine, CanvasName::Vertical);
+        config.active_scene_mut().sources[0].kind = SourceKind::Color { rgb: 0xff0000 };
+        engine.set_scene(config.active_scene());
+        let after = capture_canvas(&engine, CanvasName::Vertical);
+        engine.set_vertical(None);
+        let disabled = capture_canvas(&engine, CanvasName::Vertical);
+        engine.shutdown();
+
+        let png = |result: Result<mcp::ToolOutput>| {
+            let mcp::ToolOutput::Png {
+                png_base64,
+                width,
+                height,
+                canvas,
+            } = result.unwrap()
+            else {
+                panic!("expected a canvas image");
+            };
+            assert_eq!((width, height, canvas.as_str()), (90, 160, "vertical"));
+            let bytes = STANDARD.decode(png_base64).unwrap();
+            assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+            bytes
+        };
+        let before = png(before);
+        let after = png(after);
+        assert_ne!(before, after);
+        #[cfg(target_os = "linux")]
+        {
+            let before = image::load_from_memory(&before).unwrap().to_rgb8();
+            let after = image::load_from_memory(&after).unwrap().to_rgb8();
+            let [r, g, b] = before.get_pixel(45, 80).0;
+            assert!(
+                g > 200 && r < 35 && b < 35,
+                "unexpected original color: {r}, {g}, {b}"
+            );
+            let [r, g, b] = after.get_pixel(45, 80).0;
+            assert!(
+                r > 200 && g < 35 && b < 35,
+                "unexpected updated color: {r}, {g}, {b}"
+            );
+        }
+        assert!(
+            disabled
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("vertical canvas is disabled")
+        );
+    }
 
     fn request(
         main: &mut MainView,

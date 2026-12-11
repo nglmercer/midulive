@@ -139,6 +139,21 @@ pub fn render(
     autoreleasepool(|_| unsafe { ctx.clearCaches() });
 }
 
+/// Codifica un frame NV12 o BGRA como PNG en memoria.
+pub fn png_bytes(frame: &PixelBuffer) -> Result<Vec<u8>, String> {
+    autoreleasepool(|_| {
+        let space = CGColorSpace::new_device_rgb().ok_or("sin espacio de color")?;
+        // SAFETY: imagen, contexto y espacio de color válidos, con opciones vacías.
+        let data = unsafe {
+            let image = CIImage::imageWithCVPixelBuffer(&frame.0);
+            CIContext::new().PNGRepresentationOfImage_format_colorSpace_options(
+                &image, kCIFormatRGBA8, &space, &NSDictionary::new(),
+            )
+        };
+        data.map(|data| data.to_vec()).ok_or_else(|| "CoreImage no pudo codificar el PNG".into())
+    })
+}
+
 /// Guarda un frame (NV12 o BGRA) como PNG.
 pub fn write_png(frame: &PixelBuffer, path: &str) -> Result<(), String> {
     if path.is_empty() {

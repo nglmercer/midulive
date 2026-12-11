@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 
-pub(super) static DEFINITIONS: LazyLock<[Value; 9]> = LazyLock::new(definitions);
+pub(super) static DEFINITIONS: LazyLock<[Value; 10]> = LazyLock::new(definitions);
 
 pub(crate) const MIN_POSITION: i32 = -32768;
 pub(crate) const MIN_SIZE: i32 = 1;
@@ -22,6 +22,10 @@ pub(crate) const MAX_RGB: u32 = 0xffffff;
 pub(crate) enum Command {
     GetState {},
     GetInfo {},
+    CaptureCanvas {
+        #[serde(default)]
+        canvas: CanvasName,
+    },
     ListCameras {},
     RevertChanges {},
     SetScene {
@@ -101,10 +105,11 @@ fn schema(properties: Value, required: &[&str]) -> Value {
     json!({"type":"object", "properties":properties, "required":required, "additionalProperties":false})
 }
 
-fn definitions() -> [Value; 9] {
+fn definitions() -> [Value; 10] {
+    let canvas = json!({"type":"string","enum":["main","vertical"],"default":"main"});
     let layout = schema(
         json!({
-            "canvas":{"type":"string","enum":["main","vertical"],"default":"main"},
+            "canvas":canvas,
             "x":{"type":"number","minimum":MIN_POSITION,"maximum":MAX_LAYOUT},
             "y":{"type":"number","minimum":MIN_POSITION,"maximum":MAX_LAYOUT},
             "width":{"type":"number","minimum":MIN_SIZE,"maximum":MAX_LAYOUT},
@@ -139,6 +144,11 @@ fn definitions() -> [Value; 9] {
             "get_info",
             "Read the active scene, streaming and recording status, enabled destinations and their connection state, and whether the last MCP edit can be reverted.",
             schema(json!({}), &[]),
+        ),
+        tool(
+            "capture_canvas",
+            "Capture the current horizontal or enabled vertical canvas as a PNG image. Includes the visible sources in the composition. The default canvas is main.",
+            schema(json!({"canvas":canvas}), &[]),
         ),
         tool(
             "list_cameras",

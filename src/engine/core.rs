@@ -332,6 +332,7 @@ struct Inner {
     preview: Mutex<[Option<PixelBuffer>; 2]>,
     /// Tamaño en pantalla del preview de cada lienzo.
     preview_size: Mutex<[(u32, u32); 2]>,
+    capture_preview_tx: crossbeam_channel::Sender<PreviewCapture>,
     /// Mensaje del chat que muestran las fuentes «Chat individual».
     chat_highlight: Mutex<Option<Arc<crate::config::ChatHighlight>>>,
     /// Alerta que muestran las fuentes «Alertas de Twitch».
@@ -554,6 +555,7 @@ impl Engine {
         #[cfg(target_os = "macos")]
         super::devices::set_hide_notifications(config.hide_notifications);
         let (preview_tx, preview_rx) = async_channel::bounded(1);
+        let (capture_preview_tx, capture_preview_rx) = crossbeam_channel::bounded(2);
         let vertical = config.vertical.enabled.then_some((config.vertical.width, config.vertical.height));
         let inner = Arc::new(Inner {
             scene: Mutex::new(Arc::new(config.active_scene().clone())),
@@ -570,6 +572,7 @@ impl Engine {
             audio_sessions: Mutex::new(AudioSessions::default()),
             preview: Mutex::new([None, None]),
             preview_size: Mutex::new([(960, 540), (540, 960)]),
+            capture_preview_tx,
             chat_highlight: Mutex::new(None),
             twitch_alert: Mutex::new(None),
             chat_messages: Mutex::default(),
@@ -617,7 +620,7 @@ impl Engine {
         let weak = Arc::downgrade(&inner);
         let compositor_thread = std::thread::Builder::new()
             .name("midulive-compositor".into())
-            .spawn(move || compositor_loop(weak, adapt_tx))
+            .spawn(move || compositor_loop(weak, adapt_tx, capture_preview_rx))
             .expect("spawn compositor thread");
         inner.threads.lock().extend([bitrate_thread, compositor_thread]);
         #[cfg(target_os = "linux")]
@@ -896,6 +899,23 @@ impl Engine {
 
     pub fn preview_frame(&self, canvas: Canvas) -> Option<PixelBuffer> {
         self.inner.preview.lock()[ix(canvas)].clone()
+    }
+
+    /// Pide un frame al compositor. Espera fuera del hilo de la interfaz.
+    pub fn capture_preview(&self, canvas: Canvas) -> Result<PixelBuffer> {
+        let now = Instant::now();
+        let (reply, result) = crossbeam_channel::bounded(1);
+        let request = PreviewCapture {
+            canvas,
+            reply,
+            warm_until: now + Duration::from_millis(750),
+            deadline: now + Duration::from_secs(8),
+        };
+        let deadline = request.deadline;
+        self.inner.capture_preview_tx.try_send(request)
+            .map_err(|_| anyhow::anyhow!("The compositor is busy or closed"))?;
+        result.recv_deadline(deadline)
+            .map_err(|_| anyhow::anyhow!("No rendered canvas frame arrived in time"))?
     }
 
     pub fn set_preview_size(&self, canvas: Canvas, width: u32, height: u32) {
@@ -1650,6 +1670,21 @@ static ACTIVE_ENGINES: AtomicUsize = AtomicUsize::new(0);
 const PREVIEW_STALE_NS: u64 = 1_500_000_000;
 const PREVIEW_POKE_NS: u64 = 700_000_000;
 
+struct PreviewCapture {
+    canvas: Canvas,
+    reply: crossbeam_channel::Sender<Result<PixelBuffer>>,
+    warm_until: Instant,
+    deadline: Instant,
+}
+
+/// Tamaño de una captura cuando ese lienzo no tiene preview visible.
+fn offscreen_preview_size((width, height): (u32, u32)) -> (u32, u32) {
+    let edge = u64::from(width.max(height).max(1));
+    let scale = edge.min(1280);
+    let size = |dimension| ((u64::from(dimension) * scale / edge) as u32).max(1);
+    (size(width), size(height))
+}
+
 /// Suavizado de las transiciones (entra y sale despacio).
 pub(super) fn ease(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
@@ -1834,7 +1869,11 @@ impl LiveActivity {
     }
 }
 
-fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
+fn compositor_loop(
+    weak: Weak<Inner>,
+    adapt_tx: crossbeam_channel::Sender<()>,
+    capture_preview_rx: crossbeam_channel::Receiver<PreviewCapture>,
+) {
     // Cada frame tiene plazo: sin QoS interactiva el `sleep` hasta el siguiente
     // tick despierta ~2 ms tarde por la holgura de temporizadores de macOS.
     platform::process::set_thread_qos(platform::process::ThreadQos::UserInteractive);
@@ -1874,6 +1913,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
     let mut was_live = [false; 2];
     let mut was_preview = [false; 2];
     let mut last_preview_size = [(0, 0); 2];
+    let mut captures: [Option<PreviewCapture>; 2] = [None, None];
     let mut last_poke_ns = 0u64;
     let mut fps_window = Instant::now();
     let mut fps_frames = 0u32;
@@ -1893,6 +1933,27 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
         let live = session.as_ref().map_or(&[None, None], |s| &s.encoders);
         let started = session.as_ref().map(|s| s.started);
         let any_live = live.iter().any(Option::is_some);
+        let now = Instant::now();
+        for slot in &mut captures {
+            if slot.as_ref().is_some_and(|request| now >= request.deadline) {
+                *slot = None;
+            }
+        }
+        for request in capture_preview_rx.try_iter() {
+            if now >= request.deadline {
+                continue;
+            }
+            let slot = &mut captures[ix(request.canvas)];
+            if slot.is_some() {
+                let _ = request.reply.try_send(Err(anyhow::anyhow!("A capture is already pending for this canvas")));
+            } else {
+                *slot = Some(request);
+            }
+        }
+        if vertical.is_none() && let Some(request) = captures[ix(Canvas::Vertical)].take() {
+            let _ = request.reply.try_send(Err(anyhow::anyhow!("The vertical canvas is disabled")));
+        }
+        let pending_capture = captures.iter().any(Option::is_some);
         let keep_display = any_live
             && last_slots.iter().any(|(key, _)| matches!(key, CaptureKey::Display { .. } | CaptureKey::Window(_)));
         if any_live != live_activity.is_some()
@@ -1911,9 +1972,9 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             last_poke_ns = now_ns;
             let _ = inner.preview_tx.try_send(());
         }
-        inner.consuming.store(any_live || preview_enabled, Ordering::Relaxed);
+        inner.consuming.store(any_live || preview_enabled || pending_capture, Ordering::Relaxed);
 
-        if !any_live && !preview_enabled {
+        if !any_live && !preview_enabled && !pending_capture {
             // Nada que renderizar: ventana oculta y sin emisión.
             if was_live.contains(&true) || was_preview.contains(&true) {
                 outputs = [None, None];
@@ -1987,7 +2048,10 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
         if preview_target == [false; 2] {
             preview_target[ix(Canvas::Main)] = true;
         }
-        let preview_target = preview_target.map(|wanted| wanted && preview_enabled);
+        let on_screen = preview_target.map(|wanted| wanted && preview_enabled);
+        // Una petición espera al lienzo activo después de una transición.
+        let take_capture = captures.each_ref().map(|request| request.is_some() && transition.is_none());
+        let preview_target = [0, 1].map(|i| on_screen[i] || take_capture[i]);
         let is_live = live.each_ref().map(Option::is_some);
         let settings_changed = version != last_version;
         last_version = version;
@@ -2012,7 +2076,13 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
         }
         let chat_messages = inner.chat_messages.lock().clone();
         let feeds_changed = comps.each_mut().map(|comp| comp.update_feeds(&chat_messages, any_live));
-        let preview_size = *inner.preview_size.lock();
+        let mut preview_size = *inner.preview_size.lock();
+        for (i, default_size) in [(video.width, video.height), vertical.unwrap_or_default()].into_iter().enumerate() {
+            if take_capture[i] && !on_screen[i] {
+                let size = live[i].as_ref().map_or(default_size, |(_, size)| *size);
+                preview_size[i] = offscreen_preview_size(size);
+            }
+        }
         let mut new_preview: [Option<PixelBuffer>; 2] = [None, None];
 
         let mut program = Duration::ZERO;
@@ -2077,7 +2147,8 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                     || was_live[i] != is_live[i] || (encoder.is_some() && outputs[i].is_none())
                     || comp.waiting_for_images() || comp.has_fresh_images()
                     || comp.animating() || comp.needs_chat_settle() || feeds_changed[i];
-                let preview_changed = wants_preview && (!was_preview[i] || preview_size[i] != last_preview_size[i]);
+                let preview_changed = wants_preview
+                    && (!was_preview[i] || preview_size[i] != last_preview_size[i] || take_capture[i]);
                 if rerender || preview_changed {
                     if encoder.is_some() {
                         if rerender {
@@ -2235,6 +2306,23 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             let mut sizes = inner.native_sizes.lock();
             if *sizes != merged {
                 *sizes = merged;
+            }
+        }
+        for (i, preview) in new_preview.iter_mut().enumerate() {
+            if take_capture[i]
+                && let Some(frame) = preview.as_ref()
+                && let Some(request) = &captures[i]
+                && (Instant::now() >= request.warm_until
+                    || (!comps[i].waiting_for_images() && scenes[i].as_ref().is_some_and(|scene| {
+                        scene.frames.values().all(|input| input.size_only || input.slot.frame().is_some())
+                    })))
+            {
+                if let Some(request) = captures[i].take() {
+                    let _ = request.reply.try_send(Ok(frame.clone()));
+                }
+            }
+            if !on_screen[i] {
+                *preview = None;
             }
         }
         if preview_removed.contains(&true) || new_preview.iter().any(Option::is_some) {

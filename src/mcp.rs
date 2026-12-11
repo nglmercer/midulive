@@ -6,6 +6,7 @@ pub(crate) mod tools;
 pub(crate) use socket::{Request, listen};
 
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Read, Write};
 use tools::DEFINITIONS;
@@ -13,7 +14,20 @@ use tools::DEFINITIONS;
 const PROTOCOL_VERSION: &str = "2025-11-25";
 const MAX_REQUEST: u64 = 64 * 1024;
 
-type ToolResult = std::result::Result<Value, String>;
+// Las respuestas JSON conservan su formato en el socket privado.
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+pub(crate) enum ToolOutput {
+    Png {
+        png_base64: String,
+        width: usize,
+        height: usize,
+        canvas: String,
+    },
+    Json(Value),
+}
+
+type ToolResult = std::result::Result<ToolOutput, String>;
 
 fn rpc_error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
@@ -65,7 +79,22 @@ fn handle(line: &str, call: impl FnOnce(&str, &Value) -> ToolResult) -> Option<V
                 return Some(rpc_error(id, -32602, "Unknown tool"));
             }
             match call(name, &arguments) {
-                Ok(value) => json!({"content":[{"type":"text","text":value.to_string()}]}),
+                Ok(ToolOutput::Json(value)) => {
+                    json!({"content":[{"type":"text","text":value.to_string()}]})
+                }
+                Ok(ToolOutput::Png {
+                    png_base64,
+                    width,
+                    height,
+                    canvas,
+                }) => {
+                    let description =
+                        json!({"canvas":canvas,"width":width,"height":height}).to_string();
+                    json!({"content":[
+                        {"type":"image","data":png_base64,"mimeType":"image/png"},
+                        {"type":"text","text":description}
+                    ]})
+                }
                 Err(error) => json!({"content":[{"type":"text","text":error}],"isError":true}),
             }
         }
@@ -124,12 +153,13 @@ mod tests {
         )
         .unwrap();
         let tools = response["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 10);
         for name in [
             "update_sources",
             "reorder_sources",
             "get_info",
             "revert_changes",
+            "capture_canvas",
         ] {
             assert!(tools.iter().any(|tool| tool["name"] == name));
         }

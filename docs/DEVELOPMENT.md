@@ -35,6 +35,7 @@ Both processes use the same Midulive profile through a private Unix socket. If y
 
 - `get_state` lists scene and source IDs, the active scene, and each source's visibility and position.
 - `get_info` reports the active scene, whether Midulive is streaming or recording, the connection state of enabled destinations, and whether the last MCP edit can be reverted.
+- `capture_canvas` returns a PNG of the composed canvas directly in the MCP response. Use `{"canvas":"vertical"}` for the enabled vertical canvas. It defaults to `main` and can render a frame on demand with the window minimized. Captures use preview resolution or fit within 1280 pixels on the longest edge when the preview is hidden.
 - `set_scene` switches scenes. `list_cameras` gives the device IDs you can set on a camera source with `update_source`.
 - `add_source` creates camera, image, text or solid-color sources. `update_source` can rename, move, resize, hide or show any existing source, and edit the content of those four types.
 - `update_sources` takes a scene ID and an `updates` array. Use one batch to hide one camera and show another in the same scene. Each entry accepts the same source fields as `update_source`. Repeat a source ID for changes to both canvases. If any entry fails, the scene keeps its previous state.

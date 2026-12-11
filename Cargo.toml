@@ -13,6 +13,7 @@ noise-filter = ["dep:nnnoiseless"]
 anyhow = "1.0.104"
 arrayvec = "0.7.8"
 async-channel = "2.5.0"
+base64 = "0.22.1"
 bytes = "1.12.1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crossbeam-channel = "0.5.17"
