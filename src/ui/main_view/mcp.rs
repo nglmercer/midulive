@@ -2,6 +2,7 @@
 
 use super::MainView;
 use crate::config::{Canvas, Config, Scene, Source, SourceKind};
+use crate::engine::{DestState, Stats};
 use crate::mcp::tools::{
     CanvasName, Command, Content, LayoutPatch, MAX_LAYOUT, MAX_RGB, MAX_TEXT_CHARS, MIN_POSITION,
     MIN_SIZE, SourceUpdate,
@@ -40,17 +41,46 @@ pub(super) fn start(cx: &mut Context<MainView>) {
 
 impl Command {
     fn apply(self, main: &mut MainView, cx: &mut Context<MainView>) -> Result<Value> {
+        if matches!(
+            self,
+            Self::SetScene { .. }
+                | Self::AddSource { .. }
+                | Self::UpdateSource { .. }
+                | Self::UpdateSources { .. }
+                | Self::ReorderSources { .. }
+        ) {
+            ensure!(
+                main.drag.is_none(),
+                "Finish the source drag before editing through MCP"
+            );
+            main.history
+                .record(&main.config.scenes, main.config.active_scene, false);
+        }
         let config = &mut main.config;
         match self {
             Self::GetState {} => Ok(state(config)),
+            Self::GetInfo {} => Ok(info(main, &main.engine.output_stats())),
             Self::ListCameras {} => unreachable!("camera listing runs in the background"),
+            Self::RevertChanges {} => {
+                ensure!(
+                    can_revert(main),
+                    "The latest scene or source edit cannot be reverted through MCP"
+                );
+                let step = main.history.undo().context("No MCP edit to revert")?;
+                main.restore(step, true, cx);
+                Ok(
+                    json!({"reverted":true,"active_scene_id":main.config.active_scene().id.to_string()}),
+                )
+            }
             Self::SetScene { scene_id } => {
                 let id = scene_id.parse().context("Invalid scene ID")?;
                 ensure!(
                     config.scenes.iter().any(|scene| scene.id == id),
                     "Scene not found: {scene_id}"
                 );
-                main.select_scene(id, cx);
+                if main.set_active_scene(id) {
+                    main.mcp_scene_changed(cx);
+                }
                 Ok(json!({"active_scene_id":id.to_string()}))
             }
             Self::AddSource {
@@ -65,8 +95,9 @@ impl Command {
                     layout.apply(&mut source, config.vertical.enabled)?;
                 }
                 let result = source_info(&source, config.vertical.enabled);
-                main.insert_source(id, source, cx)
+                main.insert_source(id, source)
                     .with_context(|| format!("Scene not found: {scene_id}"))?;
+                main.mcp_scene_changed(cx);
                 Ok(result)
             }
             Self::UpdateSource {
@@ -87,7 +118,7 @@ impl Command {
                 let (source, changed) = update.apply(scene, vertical)?;
                 let result = source_info(source, vertical);
                 if changed {
-                    main.scene_changed(cx);
+                    main.mcp_scene_changed(cx);
                 }
                 Ok(result)
             }
@@ -103,7 +134,7 @@ impl Command {
                 let result = scene_info(&staged, vertical);
                 if scene.sources != staged.sources {
                     scene.sources = staged.sources;
-                    main.scene_changed(cx);
+                    main.mcp_scene_changed(cx);
                 }
                 Ok(result)
             }
@@ -116,12 +147,54 @@ impl Command {
                 let changed = reorder_sources(scene, &source_ids)?;
                 let result = scene_info(scene, vertical);
                 if changed {
-                    main.scene_changed(cx);
+                    main.mcp_scene_changed(cx);
                 }
                 Ok(result)
             }
         }
     }
+}
+
+fn can_revert(main: &MainView) -> bool {
+    main.drag.is_none()
+        && main
+            .history
+            .can_revert_mcp(&main.config.scenes, main.config.active_scene)
+}
+
+fn info(main: &MainView, stats: &Stats) -> Value {
+    let config = &main.config;
+    let scene = config.active_scene();
+    let destinations: Vec<_> = config
+        .destinations
+        .iter()
+        .filter_map(|dest| {
+            let stat = stats.dests.iter().find(|stat| stat.id == dest.id);
+            if !dest.enabled && stat.is_none() {
+                return None;
+            }
+            let state = match stat.and_then(|stat| stat.state.as_ref()) {
+                Some(DestState::Connecting) => "connecting",
+                Some(DestState::Live) => "live",
+                Some(DestState::Reconnecting { .. }) => "reconnecting",
+                Some(DestState::Failed(_)) => "failed",
+                Some(DestState::Stopped) => "stopped",
+                None if config.automatic_tiktok(dest) && main.tiktok.preparing() => "preparing",
+                None if !config.destination_ready(dest) => "not_configured",
+                None => "idle",
+            };
+            Some(json!({
+                "id":dest.id.to_string(),"name":dest.name,"platform":dest.platform,
+                "enabled":dest.enabled,"state":state,"test_mode":dest.test_mode(),"kbps":stat.map(|stat| stat.kbps)
+            }))
+        })
+        .collect();
+    json!({
+        "active_scene":{"id":scene.id.to_string(),"name":scene.name},
+        "streaming":stats.streaming,"stream_seconds":stats.stream_secs,
+        "recording":stats.recording,"record_seconds":stats.record_secs,
+        "destinations":destinations,"can_revert_changes":can_revert(main)
+    })
 }
 
 fn find_scene<'a>(config: &'a mut Config, scene_id: &str) -> Result<&'a mut Scene> {
@@ -398,7 +471,8 @@ mod tests {
                 camera.set_layout(canvas, layout);
             }
             let camera_id = camera.id.to_string();
-            main.insert_source(previous, camera, cx).unwrap();
+            main.insert_source(previous, camera).unwrap();
+            main.scene_changed(cx);
 
             let mut call = |name, arguments| request(main, cx, name, arguments);
             let added = call("add_source", json!({
@@ -456,7 +530,8 @@ mod tests {
                 layout.visible = false;
                 second.set_layout(canvas, layout);
             }
-            let second = main.insert_source(scene_id, second, cx).unwrap();
+            let second = main.insert_source(scene_id, second).unwrap();
+            main.scene_changed(cx);
             let before = main.config.active_scene().clone();
             let first_id = first.to_string();
             let second_id = second.to_string();
@@ -489,8 +564,111 @@ mod tests {
                 assert_eq!(changed["sources"][1]["layouts"][canvas]["visible"], true);
             }
             assert_eq!(request(main, cx, "update_sources", batch).unwrap(), changed);
-            main.undo(cx);
+            assert_eq!(
+                request(main, cx, "get_info", json!({})).unwrap()["can_revert_changes"],
+                true
+            );
+            assert_eq!(
+                request(main, cx, "revert_changes", json!({})).unwrap()["reverted"],
+                true
+            );
+            assert!(request(main, cx, "revert_changes", json!({})).is_err());
             assert_eq!(main.config.active_scene(), &before);
+            main.engine.shutdown();
+        });
+    }
+
+    #[gpui_kit::test]
+    fn revert_preserves_the_live_scene_and_rejects_newer_manual_edits(cx: &mut TestAppContext) {
+        let (_, main) = crate::ui::ui_tests::open(cx);
+        main.update(cx, |main, cx| {
+            let on_air = main.config.active_scene().id;
+            let inactive = Scene::new("Inactive");
+            let inactive_id = inactive.id;
+            main.config.scenes.push(inactive);
+            main.scene_changed(cx);
+            let request_add = json!({
+                "scene_id":inactive_id.to_string(),"name":"Overlay","content":{"kind":"color","rgb":42}
+            });
+            request(main, cx, "add_source", request_add).unwrap();
+            request(main, cx, "revert_changes", json!({})).unwrap();
+            assert!(main.config.scenes[1].sources.is_empty());
+            assert_eq!(main.config.active_scene().id, on_air);
+
+            let switch = json!({"scene_id":inactive_id.to_string()});
+            request(main, cx, "set_scene", switch.clone()).unwrap();
+            assert_eq!(main.config.active_scene().id, inactive_id);
+            request(main, cx, "revert_changes", json!({})).unwrap();
+            assert_eq!(main.config.active_scene().id, on_air);
+            main.redo(cx);
+            assert_eq!(main.config.active_scene().id, inactive_id);
+            assert!(request(main, cx, "revert_changes", json!({})).is_err());
+            main.undo(cx);
+            assert_eq!(main.config.active_scene().id, on_air);
+
+            let id = main.add_source("Camera overlay".into(), SourceKind::Color { rgb: 0x123456 }, cx);
+            request(main, cx, "update_source", json!({
+                "scene_id":on_air.to_string(),"source_id":id.to_string(),"layout":{"visible":false}
+            })).unwrap();
+            main.source_mut(id).unwrap().name = "Manual rename".into();
+            main.scene_changed(cx);
+            let status = request(main, cx, "get_info", json!({})).unwrap();
+            assert_eq!(status["can_revert_changes"], false);
+            assert!(request(main, cx, "revert_changes", json!({})).is_err());
+            assert_eq!(main.source(id).unwrap().name, "Manual rename");
+            assert!(!main.source(id).unwrap().visible);
+            main.engine.shutdown();
+        });
+    }
+
+    #[gpui_kit::test]
+    fn get_info_reports_safe_destination_status(cx: &mut TestAppContext) {
+        use crate::{config::Platform, engine::DestStats};
+
+        let (_, main) = crate::ui::ui_tests::open(cx);
+        main.update(cx, |main, cx| {
+            let twitch = main
+                .config
+                .destinations
+                .iter_mut()
+                .find(|dest| dest.platform == Platform::Twitch)
+                .unwrap();
+            twitch.enabled = true;
+            twitch.bandwidth_test = true;
+            twitch.server = "rtmps://stream.invalid/app".into();
+            twitch.key = "private-key".into();
+            let id = twitch.id;
+            let idle = request(main, cx, "get_info", json!({})).unwrap();
+            assert_eq!(idle["streaming"], false);
+            assert_eq!(idle["recording"], false);
+            assert_eq!(idle["destinations"].as_array().unwrap().len(), 1);
+            assert_eq!(idle["destinations"][0]["state"], "idle");
+
+            let stats = Stats {
+                streaming: true,
+                recording: true,
+                stream_secs: 120,
+                record_secs: 80,
+                dests: vec![DestStats {
+                    id,
+                    kbps: 3200,
+                    state: Some(DestState::Reconnecting {
+                        attempt: 3,
+                        error: "private-key".into(),
+                    }),
+                    ..DestStats::default()
+                }],
+                ..Stats::default()
+            };
+            let active = info(main, &stats);
+            assert_eq!(active["stream_seconds"], 120);
+            assert_eq!(active["record_seconds"], 80);
+            assert_eq!(active["destinations"][0]["state"], "reconnecting");
+            assert_eq!(active["destinations"][0]["test_mode"], true);
+            assert_eq!(active["destinations"][0]["kbps"], 3200);
+            let response = active.to_string();
+            assert!(!response.contains("private-key"));
+            assert!(!response.contains("stream.invalid"));
             main.engine.shutdown();
         });
     }

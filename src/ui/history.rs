@@ -102,6 +102,7 @@ pub struct History {
     /// Estado tras el último cambio registrado.
     base: Snapshot,
     last: Option<(Change, Instant)>,
+    latest_mcp: bool,
 }
 
 impl History {
@@ -111,6 +112,7 @@ impl History {
             redo: Vec::new(),
             base: Snapshot::capture(scenes, active_scene, &[]),
             last: None,
+            latest_mcp: false,
         }
     }
 
@@ -130,10 +132,26 @@ impl History {
     }
 
     fn record_at(&mut self, scenes: &[Scene], active_scene: u64, merge: bool, now: Instant) {
-        if scenes_eq(&self.base.scenes, scenes) {
+        self.record_edit(scenes, active_scene, merge, false, now);
+    }
+
+    /// Una orden MCP es un paso propio, incluido el cambio de escena activa.
+    pub fn record_mcp(&mut self, scenes: &[Scene], active_scene: u64) {
+        self.record_edit(scenes, active_scene, false, true, Instant::now());
+    }
+
+    pub fn can_revert_mcp(&self, scenes: &[Scene], active_scene: u64) -> bool {
+        self.latest_mcp && self.base.active_scene == active_scene && scenes_eq(&self.base.scenes, scenes)
+    }
+
+    fn record_edit(&mut self, scenes: &[Scene], active_scene: u64, merge: bool, mcp: bool, now: Instant) {
+        let scene_switched = self.base.active_scene != active_scene;
+        if scenes_eq(&self.base.scenes, scenes) && !(mcp && scene_switched) {
+            self.latest_mcp &= !scene_switched;
             self.base.active_scene = active_scene;
             return;
         }
+        self.latest_mcp = mcp;
         let change = if merge { classify(&self.base.scenes, scenes) } else { Change::Other };
         let merged = merge && self.merges_with_last(change, now);
         let next = Snapshot::capture(scenes, active_scene, &self.base.scenes);
@@ -186,6 +204,7 @@ impl History {
     /// Devuelve el estado al que volver. Registra antes cualquier cambio pendiente.
     pub fn undo(&mut self) -> Option<Step> {
         let step = self.undo.pop_back()?;
+        self.latest_mcp = false;
         self.redo.push(std::mem::replace(&mut self.base, step));
         self.last = None;
         Some(self.base.restore())
@@ -193,6 +212,7 @@ impl History {
 
     pub fn redo(&mut self) -> Option<Step> {
         let step = self.redo.pop()?;
+        self.latest_mcp = false;
         self.undo.push_back(std::mem::replace(&mut self.base, step));
         self.last = None;
         Some(self.base.restore())
@@ -238,7 +258,10 @@ pub fn focus_after(
         .find(|s| !prev.iter().find(|p| p.id == s.id).is_some_and(|p| scene_eq(p, s)))
         .map(|s| s.id);
     let Some(first_id) = next.first().map(|s| s.id) else { return (current.0, None) };
+    // Un paso que sólo cambia la escena activa vuelve a la escena guardada.
     let active = changed
+        .or_else(|| (prev.len() == next.len() && exists(step_active) && prev.iter().zip(next).all(|(a, b)| scene_eq(a, b)))
+            .then_some(step_active))
         .or(exists(current.0).then_some(current.0))
         .or(exists(step_active).then_some(step_active))
         .unwrap_or(first_id);

@@ -1419,7 +1419,7 @@ impl Engine {
         }
     }
 
-    pub fn stats(&self) -> Stats {
+    pub fn output_stats(&self) -> Stats {
         let inner = &self.inner;
         // Cada lock en su propia sentencia: los temporales de un literal de struct
         // viven hasta el final de la expresión y se bloquearían entre sí.
@@ -1493,7 +1493,12 @@ impl Engine {
                 }
             }
         }
-        drop(session);
+        stats
+    }
+
+    pub fn stats(&self) -> Stats {
+        let inner = &self.inner;
+        let mut stats = self.output_stats();
         stats.record_error = inner.last_record_error.lock().lock().clone();
         let (cpu, mem) = inner.cpu.lock().sample();
         stats.cpu_percent = cpu;

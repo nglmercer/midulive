@@ -124,9 +124,15 @@ mod tests {
         )
         .unwrap();
         let tools = response["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 7);
-        assert!(tools.iter().any(|tool| tool["name"] == "update_sources"));
-        assert!(tools.iter().any(|tool| tool["name"] == "reorder_sources"));
+        assert_eq!(tools.len(), 9);
+        for name in [
+            "update_sources",
+            "reorder_sources",
+            "get_info",
+            "revert_changes",
+        ] {
+            assert!(tools.iter().any(|tool| tool["name"] == name));
+        }
         let response = handle(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_state"}}"#,
             |_, _| Err("Midulive unavailable".into()),

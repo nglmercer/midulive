@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 
-pub(super) static DEFINITIONS: LazyLock<[Value; 7]> = LazyLock::new(definitions);
+pub(super) static DEFINITIONS: LazyLock<[Value; 9]> = LazyLock::new(definitions);
 
 pub(crate) const MIN_POSITION: i32 = -32768;
 pub(crate) const MIN_SIZE: i32 = 1;
@@ -21,7 +21,9 @@ pub(crate) const MAX_RGB: u32 = 0xffffff;
 )]
 pub(crate) enum Command {
     GetState {},
+    GetInfo {},
     ListCameras {},
+    RevertChanges {},
     SetScene {
         scene_id: String,
     },
@@ -99,7 +101,7 @@ fn schema(properties: Value, required: &[&str]) -> Value {
     json!({"type":"object", "properties":properties, "required":required, "additionalProperties":false})
 }
 
-fn definitions() -> [Value; 7] {
+fn definitions() -> [Value; 9] {
     let layout = schema(
         json!({
             "canvas":{"type":"string","enum":["main","vertical"],"default":"main"},
@@ -131,6 +133,11 @@ fn definitions() -> [Value; 7] {
         tool(
             "get_state",
             "List scenes, the active scene, sources in back-to-front layer order, and their layouts in canvas pixels.",
+            schema(json!({}), &[]),
+        ),
+        tool(
+            "get_info",
+            "Read the active scene, streaming and recording status, enabled destinations and their connection state, and whether the last MCP edit can be reverted.",
             schema(json!({}), &[]),
         ),
         tool(
@@ -171,6 +178,11 @@ fn definitions() -> [Value; 7] {
                 json!({"scene_id":{"type":"string"},"source_ids":{"type":"array","uniqueItems":true,"items":{"type":"string"}}}),
                 &["scene_id", "source_ids"],
             ),
+        ),
+        tool(
+            "revert_changes",
+            "Undo the last MCP scene or source edit if it is still the most recent edit. A batch is reverted as one step.",
+            schema(json!({}), &[]),
         ),
     ]
 }

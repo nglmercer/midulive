@@ -673,9 +673,21 @@ impl MainView {
     /// Tras modificar la escena activa: actualiza el motor, lo apunta en el
     /// historial de deshacer y marca para guardar.
     pub fn scene_changed(&mut self, cx: &mut Context<Self>) {
+        self.commit_scene(false, cx);
+    }
+
+    fn mcp_scene_changed(&mut self, cx: &mut Context<Self>) {
+        self.commit_scene(true, cx);
+    }
+
+    fn commit_scene(&mut self, from_mcp: bool, cx: &mut Context<Self>) {
         self.note_scene_switch();
         self.countdowns_on_shown();
-        self.history.record(&self.config.scenes, self.config.active_scene, true);
+        if from_mcp {
+            self.history.record_mcp(&self.config.scenes, self.config.active_scene);
+        } else {
+            self.history.record(&self.config.scenes, self.config.active_scene, true);
+        }
         self.engine.set_scenes(&self.config.scenes);
         self.engine.set_scene(self.config.active_scene());
         self.dirty = true;
@@ -722,7 +734,7 @@ impl MainView {
         // Lo que aún no se hubiera registrado (p. ej. un arrastre a medias) es el último paso.
         self.history.record(&self.config.scenes, self.config.active_scene, false);
         if let Some(step) = self.history.undo() {
-            self.restore(step, cx);
+            self.restore(step, false, cx);
         }
     }
 
@@ -730,19 +742,24 @@ impl MainView {
         self.drag = None;
         self.history.record(&self.config.scenes, self.config.active_scene, false);
         if let Some(step) = self.history.redo() {
-            self.restore(step, cx);
+            self.restore(step, false, cx);
         }
     }
 
-    fn restore(&mut self, step: history::Step, cx: &mut Context<Self>) {
+    fn restore(&mut self, step: history::Step, use_recorded_scene: bool, cx: &mut Context<Self>) {
         let mut scenes = step.scenes;
         history::keep_countdown_state(&mut scenes, &self.config.scenes);
         let prev = std::mem::replace(&mut self.config.scenes, scenes);
         // Un paso anterior a activar el lienzo vertical no tiene sus posiciones.
         self.config.ensure_vertical_layouts();
-        let current = (self.config.active_scene, self.selected);
-        (self.config.active_scene, self.selected) =
-            history::focus_after(&prev, &self.config.scenes, current, step.active_scene);
+        if use_recorded_scene {
+            self.config.active_scene = step.active_scene;
+            self.selected = self.selected.filter(|id| self.config.active_scene().sources.iter().any(|s| s.id == *id));
+        } else {
+            let current = (self.config.active_scene, self.selected);
+            (self.config.active_scene, self.selected) =
+                history::focus_after(&prev, &self.config.scenes, current, step.active_scene);
+        }
         self.scene_changed(cx);
     }
 
@@ -864,11 +881,18 @@ impl MainView {
     // ----- escenas -----
 
     fn select_scene(&mut self, id: u64, cx: &mut Context<Self>) {
-        if self.config.active_scene != id {
-            self.config.active_scene = id;
-            self.selected = None;
+        if self.set_active_scene(id) {
             self.scene_changed(cx);
         }
+    }
+
+    fn set_active_scene(&mut self, id: u64) -> bool {
+        if self.config.active_scene == id {
+            return false;
+        }
+        self.config.active_scene = id;
+        self.selected = None;
+        true
     }
 
     /// La siguiente de la lista (o la anterior, con `step` -1), dando la vuelta.
@@ -1128,10 +1152,12 @@ impl MainView {
 
     pub fn add_source(&mut self, name: String, kind: SourceKind, cx: &mut Context<Self>) -> u64 {
         let source = self.config.new_source(name, kind);
-        self.insert_source(self.config.active_scene().id, source, cx).expect("active scene exists")
+        let id = self.insert_source(self.config.active_scene().id, source).expect("active scene exists");
+        self.scene_changed(cx);
+        id
     }
 
-    fn insert_source(&mut self, scene_id: u64, source: Source, cx: &mut Context<Self>) -> Option<u64> {
+    fn insert_source(&mut self, scene_id: u64, source: Source) -> Option<u64> {
         let is_active = self.config.active_scene().id == scene_id;
         let scene = self.config.scenes.iter_mut().find(|scene| scene.id == scene_id)?;
         let id = source.id;
@@ -1139,7 +1165,6 @@ impl MainView {
         if is_active {
             self.selected = Some(id);
         }
-        self.scene_changed(cx);
         Some(id)
     }
 
