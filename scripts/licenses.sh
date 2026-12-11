@@ -5,4 +5,5 @@
 set -eu
 cd "$(dirname "$0")/.."
 cargo about generate --locked -c about.toml -o THIRD_PARTY_LICENSES.md scripts/licenses.hbs
+sed -i 's/[[:space:]]*$//' THIRD_PARTY_LICENSES.md
 echo "THIRD_PARTY_LICENSES.md actualizado"

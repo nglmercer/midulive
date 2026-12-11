@@ -12,6 +12,8 @@ mod settings;
 mod chat;
 mod live_panel;
 mod twitch;
+#[cfg(target_os = "macos")]
+mod update;
 mod youtube;
 #[cfg(test)]
 mod mouse_tests;
@@ -32,6 +34,9 @@ actions!(
         ToggleChatPanel, ChatZoomIn, ChatZoomOut
     ]
 );
+
+#[cfg(target_os = "macos")]
+actions!(midulive, [CheckForUpdates]);
 
 /// Iconos propios (SVG estilo Lucide) que complementan el set incluido en gpui-kit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +145,7 @@ const PLATFORM_LOGOS: &[(&str, &[u8])] = &[
     ("midulive/platforms/instagram.svg", include_bytes!("../../resources/platforms/instagram.svg")),
     ("midulive/platforms/tiktok.svg", include_bytes!("../../resources/platforms/tiktok.svg")),
     ("midulive/platforms/x.svg", include_bytes!("../../resources/platforms/x.svg")),
+    ("midulive/platforms/facebook.svg", include_bytes!("../../resources/platforms/facebook.svg")),
 ];
 
 /// Morado de Twitch.
@@ -164,6 +170,7 @@ pub fn platform_logo_sized(platform: Platform, size: f32, muted: Hsla) -> AnyEle
         Platform::Instagram => "midulive/platforms/instagram.svg",
         Platform::TikTok => "midulive/platforms/tiktok.svg",
         Platform::X => "midulive/platforms/x.svg",
+        Platform::Facebook => "midulive/platforms/facebook.svg",
         Platform::Custom => {
             return div()
                 .flex()
@@ -306,6 +313,8 @@ pub fn set_menus(cx: &mut App) {
     cx.set_menus([
         Menu::new("Midulive").items([
             MenuItem::action(tr("Acerca de Midulive", "About Midulive"), ShowAbout),
+            #[cfg(target_os = "macos")]
+            MenuItem::action(tr("Buscar actualizaciones…", "Check for Updates…"), CheckForUpdates),
             MenuItem::separator(),
             MenuItem::action(tr("Ajustes…", "Settings…"), OpenSettings),
             MenuItem::separator(),

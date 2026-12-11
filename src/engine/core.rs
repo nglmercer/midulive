@@ -7,13 +7,14 @@
 
 use super::audio::{Mixer, SAMPLE_RATE};
 use super::capture::{CaptureKey, FrameSlot, MaskedSlot};
-use super::compositor::{Compositor, MetalResources, SourceFrame, Target};
+use super::compositor::{Compositor, GpuResources, SourceFrame, Target};
 use super::enhanced::{EnhancedState, Interleaver};
 use super::flv::{self, MediaPacket, StreamInfo};
 use super::gpu::{EncoderStatus, GpuSampler, GpuStats, Renderer};
 use super::media::VideoControl;
 use super::output::{BroadcastOptions, Broadcaster, DestState, Headers, OutputWorkers, QueueSample};
 use super::recorder::Recorder;
+use super::seams::{CaptureSession, CaptureSessionHandle, SegmentationHandle, VideoEncoderHandle};
 use super::segment::Segmenter;
 use super::sys::PixelBuffer;
 use super::video_encoder::{FrameTick, KeyframeNeed, KeyframeRequester, VideoEncoder, VideoEncoderConfig};
@@ -24,10 +25,9 @@ use crate::config::{
 use crate::i18n::tr;
 use anyhow::{Result, bail};
 use parking_lot::{Mutex, RwLock};
-use std::any::Any;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -140,7 +140,7 @@ impl AudioFanout {
 
 /// Codificador y reparto de un lienzo.
 struct Pipeline {
-    encoder: Arc<VideoEncoder>,
+    encoder: VideoEncoderHandle,
     kind: EncoderKind,
     hub: Arc<Hub>,
     info: SessionInfo,
@@ -214,13 +214,19 @@ type CaptureSlots = HashMap<CaptureKey, CaptureSlot>;
 /// Sesión de una captura que se está reabriendo (ver `Inner::reopen_capture`).
 struct Reopening;
 
+impl CaptureSession for Reopening {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 struct CaptureEntry {
     slot: Arc<FrameSlot>,
     /// Sólo en vídeos: silencio y bucle, que se ajustan sin reiniciar.
     video: Option<Arc<VideoControl>>,
     /// Sólo mientras alguna fuente visible de esta captura quita el fondo.
-    segmenter: Option<Segmenter>,
-    _session: Arc<dyn Any + Send + Sync>,
+    segmenter: Option<SegmentationHandle>,
+    _session: CaptureSessionHandle,
 }
 
 /// Cambio de escena en curso.
@@ -358,12 +364,30 @@ struct Inner {
     /// Con qué compone el compositor (lo actualiza su hilo).
     renderer: Mutex<Renderer>,
     enhanced: enhanced_session::Shared,
+    /// Hilos del motor, para apagarlos antes de soltar los recursos nativos.
+    threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // Engine es clonable: el dispositivo compartido no puede reiniciarse cuando
+        // `shutdown()` cierra el primer handle, porque otros clones/encoders aún pueden
+        // tener texturas del dispositivo anterior. Se reinicia sólo cuando desaparece
+        // el último `Inner` y además el apagado explícito ya unió los hilos.
+        if ACTIVE_ENGINES.fetch_sub(1, Ordering::AcqRel) == 1
+            && !self.running.load(Ordering::Relaxed)
+            && self.threads.lock().is_empty()
+        {
+            platform::vulkan_shared::shutdown();
+        }
+    }
 }
 
 #[derive(Default)]
 struct AudioSessions {
-    mic: Option<(Option<String>, Arc<dyn Any + Send + Sync>)>,
-    system: Option<Arc<dyn Any + Send + Sync>>,
+    mic: Option<(Option<String>, CaptureSessionHandle)>,
+    system: Option<CaptureSessionHandle>,
 }
 
 #[derive(Clone)]
@@ -422,7 +446,7 @@ impl Inner {
             let mut captures = inner.captures.lock();
             // Si entretanto la escena dejó de necesitarla (o se volvió a crear), nada que hacer.
             let Some(entry) = captures.get_mut(&key) else { return };
-            if entry._session.downcast_ref::<Reopening>().is_none() {
+            if entry._session.as_any().downcast_ref::<Reopening>().is_none() {
                 return;
             }
             entry._session = super::start_capture(&key, entry.slot.clone(), &video, entry.video.clone(), &inner.consuming);
@@ -481,8 +505,10 @@ impl Inner {
         }
         for (key, entry) in captures.iter_mut() {
             let wanted = segmented.get(key).copied();
-            if entry.segmenter.as_ref().map(|s| s.fast) != wanted {
-                entry.segmenter = wanted.map(|fast| Segmenter::start(entry.slot.clone(), fast, self.consuming.clone()));
+            if entry.segmenter.as_ref().map(|s| s.fast()) != wanted {
+                entry.segmenter = wanted.map(|fast| {
+                    Box::new(Segmenter::start(entry.slot.clone(), fast, self.consuming.clone())) as SegmentationHandle
+                });
             }
         }
         // Varias fuentes pueden compartir un vídeo: suena si alguna no está
@@ -503,7 +529,7 @@ impl Inner {
         }
         // El render lee una instantánea inmutable, incluso mientras se abre una captura nueva.
         *self.capture_slots.lock() = Arc::new(captures.iter().map(|(key, entry)| {
-            (key.clone(), CaptureSlot { raw: entry.slot.clone(), mask: entry.segmenter.as_ref().map(|s| s.output.clone()) })
+            (key.clone(), CaptureSlot { raw: entry.slot.clone(), mask: entry.segmenter.as_ref().map(|s| s.output()) })
         }).collect());
     }
 
@@ -525,6 +551,8 @@ impl Engine {
     /// Crea el motor y arranca el hilo de composición. Devuelve también el canal
     /// que avisa a la UI de que hay un frame de preview nuevo.
     pub fn new(config: &Config) -> (Self, async_channel::Receiver<()>) {
+        #[cfg(target_os = "macos")]
+        super::devices::set_hide_notifications(config.hide_notifications);
         let (preview_tx, preview_rx) = async_channel::bounded(1);
         let vertical = config.vertical.enabled.then_some((config.vertical.width, config.vertical.height));
         let inner = Arc::new(Inner {
@@ -565,12 +593,13 @@ impl Engine {
             gpu: Mutex::new(GpuSampler::default()),
             renderer: Mutex::new(Renderer::Pending),
             enhanced: enhanced_session::Shared::default(),
+            threads: Mutex::new(Vec::new()),
         });
         // VideoToolbox puede tardar en aplicar un bitrate. El compositor sólo
         // avisa al hilo de control y nunca espera a que termine ese ajuste.
         let (adapt_tx, adapt_rx) = crossbeam_channel::bounded(1);
         let weak = Arc::downgrade(&inner);
-        std::thread::Builder::new()
+        let bitrate_thread = std::thread::Builder::new()
             .name("midulive-bitrate".into())
             .spawn(move || {
                 let mut next_revive = Instant::now();
@@ -586,10 +615,13 @@ impl Engine {
             })
             .expect("spawn bitrate thread");
         let weak = Arc::downgrade(&inner);
-        std::thread::Builder::new()
+        let compositor_thread = std::thread::Builder::new()
             .name("midulive-compositor".into())
             .spawn(move || compositor_loop(weak, adapt_tx))
             .expect("spawn compositor thread");
+        inner.threads.lock().extend([bitrate_thread, compositor_thread]);
+        #[cfg(target_os = "linux")]
+        ACTIVE_ENGINES.fetch_add(1, Ordering::AcqRel);
         let engine = Self { inner };
         engine.inner.sync_captures();
         engine.apply_audio(&config.audio);
@@ -661,6 +693,13 @@ impl Engine {
         if let Some(source) = Arc::make_mut(&mut scene).sources.iter_mut().find(|s| s.id == id) {
             source.set_geometry(canvas, rect, crop);
         }
+    }
+
+    /// Oculta (o deja de ocultar) los avisos de macOS en las capturas de pantalla
+    /// y del audio del sistema. Las que están en marcha se reabren al momento.
+    #[cfg(target_os = "macos")]
+    pub fn set_hide_notifications(&self, on: bool) {
+        super::devices::set_hide_notifications(on);
     }
 
     pub fn set_transition(&self, transition: TransitionSettings) {
@@ -778,12 +817,11 @@ impl Engine {
     /// abierto funcione. Las consultas a CoreAudio/AVFoundation se hacen fuera
     /// de los cerrojos del motor para no frenar el compositor ni la interfaz.
     pub fn check_audio_devices(&self) {
-        use super::devices::AvCapture;
         let follow_default = !(self.is_streaming() || self.is_recording());
         let mixer = &self.inner.mixer;
         let mic_snapshot = self.inner.audio_sessions.lock().mic.clone();
         if let Some((device, session)) = mic_snapshot
-            && session.downcast_ref::<AvCapture>().is_some_and(|c| c.needs_restart(follow_default))
+            && session.needs_restart(follow_default)
         {
             let mut sessions = self.inner.audio_sessions.lock();
             if sessions.mic.as_ref().is_some_and(|(_, cur)| Arc::ptr_eq(cur, &session)) {
@@ -799,7 +837,21 @@ impl Engine {
                 }
             }
         }
-        let cameras: Vec<(CaptureKey, Arc<dyn Any + Send + Sync>)> = self
+        let system_snapshot = self.inner.audio_sessions.lock().system.clone();
+        if let Some(session) = system_snapshot
+            && session.needs_restart(follow_default)
+        {
+            let mut sessions = self.inner.audio_sessions.lock();
+            if sessions.system.as_ref().is_some_and(|current| Arc::ptr_eq(current, &session)) {
+                log::info!("Reabriendo la captura de audio del sistema");
+                let old = sessions.system.take();
+                mixer.system.clear();
+                sessions.system = super::start_system_audio(mixer.system.clone());
+                drop(sessions);
+                platform::process::spawn_detached("midulive-close-capture", move || drop(old));
+            }
+        }
+        let cameras: Vec<(CaptureKey, CaptureSessionHandle)> = self
             .inner
             .captures
             .lock()
@@ -808,7 +860,7 @@ impl Engine {
             .map(|(key, entry)| (key.clone(), entry._session.clone()))
             .collect();
         for (key, session) in cameras {
-            if session.downcast_ref::<AvCapture>().is_some_and(|c| c.is_camera() && c.needs_restart(follow_default)) {
+            if session.needs_restart(follow_default) {
                 log::info!("Reabriendo la cámara ({key:?})");
                 self.inner.reopen_capture(&key);
             }
@@ -952,10 +1004,11 @@ impl Engine {
             profile: out.profile,
             rate_control: out.rate_control,
             real_time: true,
+            #[cfg(target_os = "macos")]
             quality: None,
         };
         let sink_hub = hub.clone();
-        let encoder = Arc::new(VideoEncoder::new(&encoder_cfg, Box::new(move |pkt| sink_hub.push(&pkt)))?);
+        let encoder: VideoEncoderHandle = Arc::new(VideoEncoder::new(&encoder_cfg, Box::new(move |pkt| sink_hub.push(&pkt)))?);
         let mut guard = self.inner.session.lock();
         let session = self.ensure_session(&mut guard, config)?;
         session.audio.add(&hub);
@@ -1009,16 +1062,9 @@ impl Engine {
         }
         let out = &config.output;
         let kind = out.record_codec.encoder_kind();
-        let info = SessionInfo {
-            width: video.width,
-            height: video.height,
-            fps: video.fps,
-            video_kbps,
-            audio_kbps: out.audio_bitrate_kbps,
-            hevc: kind.is_hevc(),
-        };
+        #[cfg(target_os = "linux")]
+        let kind = if out.encoder == EncoderKind::H264Software { EncoderKind::H264Software } else { kind };
         let hub = Arc::new(Hub::default());
-        hub.push(&flv::metadata_packet(&info.stream_info()));
         let encoder_cfg = VideoEncoderConfig {
             width: video.width,
             height: video.height,
@@ -1029,10 +1075,33 @@ impl Engine {
             profile: H264Profile::High,
             rate_control: RateControl::Abr,
             real_time: false,
+            #[cfg(target_os = "macos")]
             quality: out.record_quality.vt_quality(),
         };
-        let sink_hub = hub.clone();
-        let encoder = Arc::new(VideoEncoder::new(&encoder_cfg, Box::new(move |pkt| sink_hub.push(&pkt)))?);
+        let create = |cfg: &VideoEncoderConfig| {
+            let sink_hub = hub.clone();
+            VideoEncoder::new(cfg, Box::new(move |pkt| sink_hub.push(&pkt)))
+        };
+        let result = create(&encoder_cfg);
+        #[cfg(target_os = "linux")]
+        let (kind, result) = match result {
+            Err(error) if kind.is_hevc() => {
+                log::warn!("Grabación HEVC no disponible; se usa H.264: {error}");
+                let fallback = VideoEncoderConfig { kind: EncoderKind::H264Hardware, ..encoder_cfg };
+                (fallback.kind, create(&fallback))
+            }
+            result => (kind, result),
+        };
+        let encoder: VideoEncoderHandle = Arc::new(result?);
+        let info = SessionInfo {
+            width: video.width,
+            height: video.height,
+            fps: video.fps,
+            video_kbps,
+            audio_kbps: out.audio_bitrate_kbps,
+            hevc: kind.is_hevc(),
+        };
+        hub.push(&flv::metadata_packet(&info.stream_info()));
         let mut guard = self.inner.session.lock();
         let session = self.ensure_session(&mut guard, config)?;
         session.audio.add(&hub);
@@ -1308,13 +1377,22 @@ impl Engine {
 
     pub fn stop_record(&self) -> Option<PathBuf> {
         let mut path = None;
-        let hubs: Vec<Arc<Hub>> = {
+        let hubs: Vec<(Arc<Hub>, VideoEncoderHandle)> = {
             let guard = self.inner.session.lock();
             guard.as_ref().map(|s| {
-                s.recording.iter().chain(s.pipelines[0].iter()).map(|p| p.hub.clone()).collect()
+                s.recording.iter().chain(s.pipelines[0].iter())
+                    .map(|p| (p.hub.clone(), p.encoder.clone()))
+                    .collect()
             }).unwrap_or_default()
         };
-        for hub in hubs {
+        for (hub, encoder) in hubs {
+            let recording = hub.recorder.read().is_some();
+            let shared_with_stream = hub.broadcaster.read().is_some();
+            if recording && !shared_with_stream {
+                // Drena los frames pendientes antes de cerrar el grabador. Si
+                // el directo comparte el encoder, debe seguir aceptando frames.
+                encoder.flush();
+            }
             if let Some(r) = hub.recorder.write().take() {
                 // Al cerrarse el canal, el grabador drena la cola y finaliza el archivo.
                 path = Some(r.path);
@@ -1365,6 +1443,10 @@ impl Engine {
                     canvas,
                     kind: pipeline.kind,
                     hardware: pipeline.encoder.hardware(),
+                    #[cfg(target_os = "linux")]
+                    backend: pipeline.encoder.backend_name(),
+                    #[cfg(target_os = "macos")]
+                    backend: None,
                     detail: None,
                 });
                 stats.bitrates.push(CanvasBitrate {
@@ -1398,6 +1480,10 @@ impl Engine {
                     canvas: Canvas::Main,
                     kind: recording.kind,
                     hardware: recording.encoder.hardware(),
+                    #[cfg(target_os = "linux")]
+                    backend: recording.encoder.backend_name(),
+                    #[cfg(target_os = "macos")]
+                    backend: None,
                     detail: Some(tr("Grabación", "Recording").into()),
                 });
                 if let Some(r) = recording.hub.recorder.read().as_ref() {
@@ -1427,6 +1513,13 @@ impl Engine {
         self.inner.captures.lock().clear();
         *self.inner.capture_slots.lock() = Arc::default();
         *self.inner.audio_sessions.lock() = AudioSessions::default();
+        let threads = std::mem::take(&mut *self.inner.threads.lock());
+        let current = std::thread::current().id();
+        for thread in threads {
+            if thread.thread().id() != current {
+                let _ = thread.join();
+            }
+        }
     }
 }
 
@@ -1543,6 +1636,9 @@ fn adapt_bitrate(inner: &Inner, now: Instant) {
 // =====================================================================
 // Hilo de composición
 // =====================================================================
+
+#[cfg(target_os = "linux")]
+static ACTIVE_ENGINES: AtomicUsize = AtomicUsize::new(0);
 
 const PREVIEW_STALE_NS: u64 = 1_500_000_000;
 const PREVIEW_POKE_NS: u64 = 700_000_000;
@@ -1692,7 +1788,7 @@ fn shown_output<'a>(twitch: &'a Option<(PixelBuffer, bool)>, out: &'a Option<Pix
 }
 
 /// Peticiones de keyframe a un codificador de una sola pista (sin retenerlo).
-fn requester_for(encoder: &Arc<VideoEncoder>) -> KeyframeRequester {
+fn requester_for(encoder: &VideoEncoderHandle) -> KeyframeRequester {
     let weak = Arc::downgrade(encoder);
     Arc::new(move |_, need| {
         if let Some(encoder) = weak.upgrade() {
@@ -1726,12 +1822,7 @@ struct LiveActivity {
 
 impl LiveActivity {
     fn start(keep_display: bool) -> Self {
-        use objc2_foundation::{NSActivityOptions, ns_string};
-        let mut options = NSActivityOptions::UserInitiated | NSActivityOptions::LatencyCritical;
-        if keep_display {
-            options |= NSActivityOptions::IdleDisplaySleepDisabled;
-        }
-        let activity = platform::process::Activity::begin(options, ns_string!("Grabación o transmisión en curso"));
+        let activity = platform::process::Activity::begin_live("Grabación o transmisión en curso", keep_display);
         Self { _activity: activity, keeps_display: keep_display }
     }
 }
@@ -1747,7 +1838,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
         if !inner.running.load(Ordering::Relaxed) {
             return;
         }
-        if let Some(metal) = objc2::rc::autoreleasepool(|_| MetalResources::prepare()) {
+        if let Some(metal) = platform::autoreleasepool(GpuResources::prepare) {
             break metal;
         }
         *inner.renderer.lock() = Renderer::Failed;
@@ -1801,7 +1892,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             || live_activity.as_ref().is_some_and(|a: &LiveActivity| a.keeps_display != keep_display)
         {
             // La nueva antes de soltar la anterior: el sistema no ve un hueco.
-            let next = objc2::rc::autoreleasepool(|_| any_live.then(|| LiveActivity::start(keep_display)));
+            let next = platform::autoreleasepool(|| any_live.then(|| LiveActivity::start(keep_display)));
             live_activity = next;
         }
         let now_ns = super::sys::now_ns();
@@ -1923,7 +2014,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
 
         // Sin este pool, los objetos autoliberados de CoreImage (y con ellos los
         // frames que referencian) se acumularían para siempre en este hilo.
-        objc2::rc::autoreleasepool(|_| {
+        platform::autoreleasepool(|| {
             let wall_ms = crate::config::now_ms();
             enum Submitted {
                 None,
@@ -1989,6 +2080,10 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                             twitch_outputs[i] = None;
                             // Con una alerta de Twitch, el preview sale de la copia que la lleva.
                             let scaled = (wants_preview && !comp.shows_twitch_alert()).then_some(preview_size[i]);
+                            #[cfg(target_os = "linux")]
+                            comp.set_zero_copy_output(encoder.as_ref().is_some_and(|(encoders, _)| {
+                                encoders.iter().all(|(encoder, _, _)| encoder.accepts_gpu_frames())
+                            }));
                             let enqueued = time_stage(profile, &mut program, || {
                                 submit_scene(comp, shown, from, wall_ms, Target::Program, scaled)
                             });
@@ -2183,10 +2278,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
 fn recording_quality_uses_dedicated_high_bitrate_encoder_and_releases_cleanly() {
     use crate::config::{RecordCodec, RecordQuality};
     let files = tempfile::tempdir().unwrap();
-    for (codec, expected_kind) in [
-        (RecordCodec::Hevc, EncoderKind::HevcHardware),
-        (RecordCodec::H264, EncoderKind::H264Hardware),
-    ] {
+    for codec in [RecordCodec::Hevc, RecordCodec::H264] {
         let mut cfg = Config::default();
         cfg.audio.mic_enabled = false;
         cfg.audio.system_enabled = false;
@@ -2200,19 +2292,21 @@ fn recording_quality_uses_dedicated_high_bitrate_encoder_and_releases_cleanly() 
 
         let (engine, _preview) = Engine::new(&cfg);
         let path = engine.start_record(&cfg).unwrap();
-        {
+        let actual_kind = {
             let guard = engine.inner.session.lock();
             let session = guard.as_ref().unwrap();
             assert!(session.pipelines[0].is_none(), "no crea pipeline de emisión sólo por grabar");
             let rec = session.recording.as_ref().expect("codificador dedicado de grabación");
-            assert_eq!(rec.kind, expected_kind);
-            assert_eq!(rec.info.hevc, codec == RecordCodec::Hevc);
+            let allow_fallback = cfg!(target_os = "linux") && codec == RecordCodec::Hevc;
+            assert!(rec.kind == codec.encoder_kind() || (allow_fallback && rec.kind == EncoderKind::H264Hardware));
+            assert_eq!(rec.info.hevc, rec.kind.is_hevc());
             assert_eq!(rec.info.video_kbps, RecordQuality::High.bitrate_kbps(1280, 720, 30).unwrap());
             assert!(rec.info.video_kbps > cfg.output.video_bitrate_kbps);
             assert!(rec.governor.is_none(), "el bitrate dinámico de red no debe degradar la grabación");
-        }
+            rec.kind
+        };
         let stats = engine.stats();
-        assert!(stats.encoders.iter().any(|e| e.detail.as_deref() == Some("Grabación") && e.kind == expected_kind));
+        assert!(stats.encoders.iter().any(|e| e.detail.as_deref() == Some("Grabación") && e.kind == actual_kind));
         std::thread::sleep(Duration::from_millis(200));
         engine.stop_record();
         engine.wait_for_outputs();
@@ -2275,8 +2369,7 @@ fn repeated_publications_release_native_sessions() {
 #[cfg(test)]
 #[test]
 fn only_visible_inputs_and_completed_masks_invalidate_each_canvas() {
-    use super::sys::{BufferPool, ColorMatrix};
-    use objc2_core_video::kCVPixelFormatType_32BGRA;
+    use super::sys::{BufferPool, ColorMatrix, PIXEL_FORMAT_32BGRA};
 
     let size = (1280, 720);
     let mut scene = Scene::new("Captura compartida");
@@ -2295,7 +2388,7 @@ fn only_visible_inputs_and_completed_masks_invalidate_each_canvas() {
     let slots = HashMap::from([(CaptureKey::Window(1), CaptureSlot { raw: raw.clone(), mask: Some(mask.clone()) })]);
     let mut main = RenderScene::resolve(&scene, Canvas::Main, size, &slots);
     let mut vertical = RenderScene::resolve(&scene, Canvas::Vertical, size, &slots);
-    let frame = BufferPool::new(16, 16, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709).unwrap().next().unwrap();
+    let frame = BufferPool::new(16, 16, PIXEL_FORMAT_32BGRA, ColorMatrix::Bt709).unwrap().next().unwrap();
     raw.publish(frame.clone());
     assert!(main.changed(0) && vertical.changed(0), "hasta la primera máscara ambos usan el original");
     assert!(!main.changed(0) && !vertical.changed(0));
@@ -2310,8 +2403,7 @@ fn only_visible_inputs_and_completed_masks_invalidate_each_canvas() {
 #[cfg(test)]
 #[test]
 fn covered_capture_only_invalidates_on_resize_and_resumes_on_reveal() {
-    use super::sys::{BufferPool, ColorMatrix};
-    use objc2_core_video::kCVPixelFormatType_32BGRA;
+    use super::sys::{BufferPool, ColorMatrix, PIXEL_FORMAT_32BGRA};
 
     let size = (128, 72);
     let mut scene = Scene::new("Cartela sobre vídeo");
@@ -2321,7 +2413,7 @@ fn covered_capture_only_invalidates_on_resize_and_resumes_on_reveal() {
     let slots = HashMap::from([(CaptureKey::Window(1), CaptureSlot { raw: raw.clone(), mask: None })]);
     let mut scene = Arc::new(scene);
     let mut render = RenderScene::resolve(&scene, Canvas::Main, size, &slots);
-    let frame = |w| BufferPool::new(w, 16, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709).unwrap().next().unwrap();
+    let frame = |w| BufferPool::new(w, 16, PIXEL_FORMAT_32BGRA, ColorMatrix::Bt709).unwrap().next().unwrap();
     raw.publish(frame(16));
     assert!(render.changed(0));
     raw.publish(frame(16));

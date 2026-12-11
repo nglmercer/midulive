@@ -1,7 +1,15 @@
-//! Utilidades comunes sobre CoreFoundation / CoreVideo.
+//! Utilidades comunes sobre los buffers de vídeo y el tiempo de la plataforma.
 
+#[cfg(target_os = "macos")]
 pub use platform::cf::{as_cfdict, dict, set_bool};
+use super::seams::VideoFrame;
 pub use platform::cv::{BufferPool, ColorMatrix, PixelBuffer};
+
+/// Formatos de píxel compartidos por los backends (`FourCC` de CoreVideo).
+pub const PIXEL_FORMAT_32BGRA: u32 = platform::cv::PIXEL_FORMAT_32BGRA;
+pub const PIXEL_FORMAT_NV12_VIDEO_RANGE: u32 = platform::cv::PIXEL_FORMAT_NV12_VIDEO_RANGE;
+pub const PIXEL_FORMAT_NV12_FULL_RANGE: u32 = platform::cv::PIXEL_FORMAT_NV12_FULL_RANGE;
+pub const PIXEL_FORMAT_R8: u32 = platform::cv::PIXEL_FORMAT_R8;
 
 /// Rejilla común de presentación. Calcula cada límite desde el origen para que
 /// 60 fotogramas duren exactamente un segundo, también tras horas de emisión.
@@ -27,13 +35,13 @@ pub fn now_ns() -> u64 {
 /// ¿La imagen es negra (o casi)? Muestrea una rejilla de 48×27 puntos del plano
 /// de luma (NV12) o de los colores (BGRA): barato, sólo para avisos.
 pub fn is_black(frame: &PixelBuffer) -> bool {
-    use objc2_core_video::kCVPixelFormatType_32BGRA;
-    let (w, h) = (frame.width(), frame.height());
+    let metadata: &dyn VideoFrame = frame;
+    let (w, h) = (metadata.width(), metadata.height());
     if w == 0 || h == 0 {
         return false;
     }
-    let planar = frame.is_planar();
-    if !planar && frame.pixel_format() != kCVPixelFormatType_32BGRA {
+    let planar = metadata.is_planar();
+    if !planar && metadata.pixel_format() != PIXEL_FORMAT_32BGRA {
         return false;
     }
     let Some(lock) = frame.lock_read() else { return false };

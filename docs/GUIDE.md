@@ -6,7 +6,7 @@
 2. Add sources with **+** in the Sources panel. Drag them in the preview to move and resize (they snap to edges and center; hold `Shift` to resize freely).
 3. Hold **Start Streaming** until it fills up (or press `⇧⌘S`). Stopping works the same way.
 
-macOS asks for camera, microphone and screen recording permission the first time each one is used.
+macOS asks for camera, microphone and screen recording permission the first time each one is used. On Linux Wayland, screen/window capture is authorized through the xdg-desktop-portal dialog and requires PipeWire; on Linux X11 it uses the X server's direct capture access instead.
 
 ## Shortcuts
 
@@ -59,9 +59,10 @@ Turn it on in **Settings → Video** (1080×1920, 720×1280 or 4:5). It has its 
 
 ## Effects and sources
 
-- **Effects** for any source with an image: rounded or circular mask, border, shadow and **background removal** for cameras (no green screen).
+- **Effects** for any source with an image: rounded or circular mask, border, shadow and **background removal** for cameras/videos (no green screen). macOS uses Vision; Linux uses an embedded MediaPipe Selfie Segmenter ONNX model running on CPU.
 - **Scenes** switch with a cut, fade or fade through black, from 150 ms to 1.5 s.
-- **Browser source**: any `http(s)` URL or local HTML file, with a transparent background and custom CSS, at 10–60 fps. It only runs while visible in some scene. Page audio is not captured.
+- **Browser source**: any `http(s)` URL or local HTML file, with a transparent background and custom CSS, at 10–60 fps. It only runs while visible in some scene. Page audio is not captured. macOS uses WKWebView; Linux uses WebKitGTK snapshots.
+- **Screen captures leave out macOS notifications** (banners and Notification Center), so a private message never shows up on stream or in a recording. You still see them. Turn it off in Settings → General.
 
 ## Recording
 
@@ -88,5 +89,5 @@ Imports the active OBS profile and scene collection: canvas, encoder, bitrates, 
 
 ## Files
 
-- Settings: `~/Library/Application Support/Midulive/config.json` (permissions `600`: it holds your stream keys).
-- Log: `~/Library/Logs/Midulive/midulive.log`.
+- Settings: `~/Library/Application Support/Midulive/config.json` on macOS, `~/.config/midulive/config.json` on Linux (permissions `600`: it holds your stream keys).
+- Log: `~/Library/Logs/Midulive/midulive.log` on macOS, `~/.local/state/midulive/midulive.log` on Linux.

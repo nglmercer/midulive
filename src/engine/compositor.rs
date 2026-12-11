@@ -550,6 +550,9 @@ pub struct PendingRender {
     preview: Option<PixelBuffer>,
 }
 
+/// Nombre neutro usado por el engine; en macOS sigue implementado con Metal.
+pub type GpuResources = MetalResources;
+
 pub struct Compositor {
     metal: MetalResources,
     canvas: (u32, u32),
@@ -1070,7 +1073,7 @@ impl Compositor {
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
             let path = path.to_string();
             IMAGE_QUEUE.exec_async(move || {
-                let buffer = objc2::rc::autoreleasepool(|_| {
+                let buffer = platform::autoreleasepool(|| {
                     let device = MTLCreateSystemDefaultDevice()?;
                     rasterize_on(&device, load_image(&path)?)
                 });
@@ -1660,7 +1663,7 @@ fn load_image(path: &str) -> Option<Retained<CIImage>> {
 
 /// Tamaño en píxeles de una imagen en disco.
 pub fn image_size(path: &str) -> Option<(f32, f32)> {
-    objc2::rc::autoreleasepool(|_| {
+    platform::autoreleasepool(|| {
         let extent = load_image(path)?.bounds();
         Some((extent.size.width as f32, extent.size.height as f32))
     })
@@ -1753,7 +1756,7 @@ impl Card {
 fn appkit_text<T>(work: impl FnOnce() -> T) -> T {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    objc2::rc::autoreleasepool(|_| work())
+    platform::autoreleasepool(|| work())
 }
 
 fn attributed(text: &str, font: &NSFont, rgb: u32) -> Retained<NSAttributedString> {
@@ -2223,7 +2226,7 @@ mod chat_tests {
 
     #[test]
     fn chat_enters_animated_and_centers_on_vertical() {
-        objc2::rc::autoreleasepool(|_| {
+        platform::autoreleasepool(|| {
             let mut comp = Compositor::new(MetalResources::prepare().unwrap());
             comp.set_canvas(1920, 1080);
             let mut scene = Scene::new("Chat");
@@ -2330,7 +2333,7 @@ mod chat_tests {
             emotes: image.iter().flat_map(|i| text.match_indices(":a:").map(|(at, _)| (at..at + 3, i.clone()))).collect(),
             ..Default::default()
         };
-        objc2::rc::autoreleasepool(|_| {
+        platform::autoreleasepool(|| {
             let card = chat_card(&chat, &ChatOverlayStyle::default(), 640.0).unwrap();
             let buffer = rasterize_card(&card).unwrap();
             platform::ci::write_png(&buffer, &path).unwrap();
@@ -2473,7 +2476,7 @@ mod core_image_parity {
 
     #[test]
     fn text_countdown_and_chat_match_core_image() {
-        objc2::rc::autoreleasepool(|_| {
+        platform::autoreleasepool(|| {
             let mut comp = Compositor::new(MetalResources::prepare().expect("Metal"));
             comp.set_canvas(16, 16);
             for (text, size, rgb) in [
@@ -2532,7 +2535,7 @@ mod preview_tests {
     #[test]
     fn strong_downscales_do_not_alias_fine_lines() {
         use super::super::sys::{BufferPool, ColorMatrix};
-        objc2::rc::autoreleasepool(|_| {
+        platform::autoreleasepool(|| {
             let (sw, sh) = (3840usize, 64usize);
             let pool = BufferPool::new(sw as u32, sh as u32, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709).unwrap();
             let mut buffer = pool.next_mut().unwrap();
@@ -2569,7 +2572,7 @@ mod preview_tests {
 
     #[test]
     fn opaque_clear_matches_the_drawn_background() {
-        objc2::rc::autoreleasepool(|_| {
+        platform::autoreleasepool(|| {
             let mut comp = Compositor::new(MetalResources::prepare().expect("Metal"));
             comp.set_canvas(32, 32);
             let mut scene = Scene::new("Fondo");
@@ -2592,7 +2595,7 @@ mod preview_tests {
 
     #[test]
     fn batched_transitions_match_separate_submissions() {
-        objc2::rc::autoreleasepool(|_| {
+        platform::autoreleasepool(|| {
             let mut comp = Compositor::new(MetalResources::prepare().expect("Metal"));
             comp.set_canvas(96, 64);
             let mut scene = Scene::new("Fundido");
@@ -2622,7 +2625,7 @@ mod preview_tests {
 
     #[test]
     fn program_and_scaled_preview_match_separate_passes() {
-        objc2::rc::autoreleasepool(|_| {
+        platform::autoreleasepool(|| {
             let mut comp = Compositor::new(MetalResources::prepare().expect("Metal"));
             let size = (192, 108);
             comp.set_canvas(size.0, size.1);
@@ -2663,7 +2666,7 @@ mod image_cache_tests {
 
     #[test]
     fn clearing_a_highlight_releases_both_wrapped_cards() {
-        objc2::rc::autoreleasepool(|_| {
+        platform::autoreleasepool(|| {
             let mut comp = Compositor::new(MetalResources::prepare().unwrap());
             let mut scene = Scene::new("Chat");
             scene.sources.push(Source::new("Chat", SourceKind::Chat(Default::default()), (400, 300)));
@@ -2686,7 +2689,7 @@ mod image_cache_tests {
 
     #[test]
     fn raster_texture_is_shared_and_released_on_idle() {
-        objc2::rc::autoreleasepool(|_| {
+        platform::autoreleasepool(|| {
             let metal = MetalResources::prepare().unwrap();
             let (mut main, mut vertical) = (Compositor::new(metal.clone()), Compositor::new(metal));
             vertical.share_images(&main);
@@ -2724,7 +2727,7 @@ mod image_cache_tests {
     /// se rehace y la versión anterior se suelta.
     #[test]
     fn canvases_share_rasterized_images() {
-        objc2::rc::autoreleasepool(|_| {
+        platform::autoreleasepool(|| {
             let metal = MetalResources::prepare().expect("Metal");
             let (mut main, mut vertical) = (Compositor::new(metal.clone()), Compositor::new(metal));
             vertical.share_images(&main);
@@ -2746,7 +2749,7 @@ mod image_cache_tests {
 
     #[test]
     fn images_of_another_scene_stay_rasterized_within_a_budget() {
-        objc2::rc::autoreleasepool(|_| {
+        platform::autoreleasepool(|| {
             let metal = MetalResources::prepare().expect("Metal");
             let mut comp = Compositor::new(metal);
             let mut scene = Scene::new("Prueba");
@@ -2781,7 +2784,7 @@ mod image_cache_tests {
 
     #[test]
     fn file_images_load_off_the_compositor_thread() {
-        objc2::rc::autoreleasepool(|_| {
+        platform::autoreleasepool(|| {
             let mut comp = Compositor::new(MetalResources::prepare().unwrap());
             let dir = tempfile::tempdir().unwrap();
             let png = dir.path().join("logo.png");
@@ -2816,7 +2819,7 @@ mod image_cache_tests {
     #[ignore = "medición de rendimiento"]
     fn image_first_appearance_cost() {
         let paths = std::env::var("MIDULIVE_BENCH_IMAGES").unwrap_or_default();
-        objc2::rc::autoreleasepool(|_| {
+        platform::autoreleasepool(|| {
             let mut comp = Compositor::new(MetalResources::prepare().unwrap());
             for path in paths.split(',').filter(|p| !p.is_empty()) {
                 let mut scene = Scene::new("Bench");

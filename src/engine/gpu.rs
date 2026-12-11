@@ -4,18 +4,24 @@
 
 use crate::config::EncoderKind;
 use crate::i18n::tr;
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState};
 use std::time::{Duration, Instant};
 
-/// Estado del compositor Metal.
+/// Estado del compositor.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Renderer {
     /// Todavía no se ha compuesto nada.
     #[default]
     Pending,
-    /// Compone en la GPU con este dispositivo.
+    /// Compone en la GPU con este dispositivo Metal.
+    #[cfg(target_os = "macos")]
     Metal { name: String, registry_id: u64 },
-    /// No se pudo crear el dispositivo Metal o compilar los shaders.
+    /// Compone en la GPU con Vulkan/wgpu.
+    Vulkan { name: String },
+    /// Compone en CPU porque no hay backend GPU disponible.
+    Cpu,
+    /// No se pudo crear el dispositivo GPU o compilar los shaders.
     Failed,
 }
 
@@ -23,6 +29,7 @@ pub enum Renderer {
 pub enum Thermal {
     #[default]
     Nominal,
+    #[cfg(target_os = "macos")]
     Fair,
     Serious,
     Critical,
@@ -35,6 +42,7 @@ pub struct EncoderStatus {
     pub kind: EncoderKind,
     /// `None`: VideoToolbox no lo informa.
     pub hardware: Option<bool>,
+    pub backend: Option<&'static str>,
     /// Para quién es, si no es el codificador del lienzo (p. ej. «Twitch 1280×720»).
     pub detail: Option<String>,
 }
@@ -65,16 +73,20 @@ impl GpuSampler {
         let now = Instant::now();
         if !self.last.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(900)) {
             self.last = Some(now);
+            #[cfg(target_os = "macos")]
             let registry_id = match renderer {
                 Renderer::Metal { registry_id, .. } => Some(*registry_id),
                 _ => None,
             };
+            #[cfg(not(target_os = "macos"))]
+            let registry_id = None;
             self.utilization = device_utilization(registry_id);
             self.avg = match (self.avg, self.utilization) {
                 (Some(avg), Some(u)) => Some(avg + (u - avg) * 0.35),
                 (_, u) => u,
             };
-            objc2::rc::autoreleasepool(|_| {
+            #[cfg(target_os = "macos")]
+            platform::autoreleasepool(|| {
                 let info = NSProcessInfo::processInfo();
                 self.thermal = match info.thermalState() {
                     NSProcessInfoThermalState::Fair => Thermal::Fair,
@@ -148,13 +160,29 @@ pub fn diagnose(
             level: Level::Bad,
             title: tr("La composición no tiene GPU", "Compositing has no GPU").into(),
             why: tr(
-                "No se pudo crear el dispositivo Metal del compositor: la escena no se compone y el preview, la emisión y la grabación se quedan sin imagen.",
-                "Could not create the compositor's Metal device: the scene is not composited and the preview, stream and recording get no picture.",
+                "No se pudo crear el dispositivo GPU del compositor: la escena no se compone y el preview, la emisión y la grabación se quedan sin imagen.",
+                "Could not create the compositor's GPU device: the scene is not composited and the preview, stream and recording get no picture.",
             )
             .into(),
             fix: tr(
-                "Reinicia Midulive y, si sigue igual, el Mac. En una máquina virtual, activa la aceleración gráfica (Metal).",
-                "Restart Midulive and, if it persists, the Mac. In a virtual machine, turn on graphics acceleration (Metal).",
+                "Reinicia Midulive y, si sigue igual, el equipo. En una máquina virtual, activa la aceleración gráfica.",
+                "Restart Midulive and, if it persists, the machine. In a virtual machine, turn on graphics acceleration.",
+            )
+            .into(),
+            action: None,
+        });
+    } else if gpu.renderer == Renderer::Cpu {
+        out.push(Finding {
+            level: Level::Warn,
+            title: tr("La composición va por CPU", "Compositing is running on the CPU").into(),
+            why: tr(
+                "No hay un compositor Vulkan disponible, así que rasterizar la escena consume CPU que la captura y la codificación podrían necesitar.",
+                "No Vulkan compositor is available, so rasterizing the scene uses CPU that capture and encoding may need.",
+            )
+            .into(),
+            fix: tr(
+                "Instala o habilita un driver Vulkan funcional; en máquinas virtuales basta a menudo con activar la aceleración gráfica.",
+                "Install or enable a working Vulkan driver; on virtual machines, turning on graphics acceleration is often enough.",
             )
             .into(),
             action: None,
@@ -283,9 +311,12 @@ mod tests {
     use super::*;
     use crate::config::Canvas;
 
-    fn metal() -> GpuStats {
+    fn gpu() -> GpuStats {
         GpuStats {
+            #[cfg(target_os = "macos")]
             renderer: Renderer::Metal { name: "Apple M3".into(), registry_id: 1 },
+            #[cfg(target_os = "linux")]
+            renderer: Renderer::Vulkan { name: "Test GPU".into() },
             utilization: Some(30.),
             utilization_avg: Some(30.),
             ..GpuStats::default()
@@ -294,33 +325,33 @@ mod tests {
 
     #[test]
     fn todo_en_gpu_es_verde() {
-        let enc = [EncoderStatus { canvas: Canvas::Main, kind: EncoderKind::H264Hardware, hardware: Some(true), detail: None }];
-        assert!(diagnose(&metal(), &enc, EncoderKind::H264Hardware, 0).is_empty());
+        let enc = [EncoderStatus { canvas: Canvas::Main, kind: EncoderKind::H264Hardware, hardware: Some(true), backend: None, detail: None }];
+        assert!(diagnose(&gpu(), &enc, EncoderKind::H264Hardware, 0).is_empty());
         assert_eq!(level(&[]), Level::Ok);
     }
 
     #[test]
     fn codificador_que_cae_a_cpu_es_rojo() {
-        let enc = [EncoderStatus { canvas: Canvas::Main, kind: EncoderKind::HevcHardware, hardware: Some(false), detail: None }];
-        let f = diagnose(&metal(), &enc, EncoderKind::HevcHardware, 0);
+        let enc = [EncoderStatus { canvas: Canvas::Main, kind: EncoderKind::HevcHardware, hardware: Some(false), backend: None, detail: None }];
+        let f = diagnose(&gpu(), &enc, EncoderKind::HevcHardware, 0);
         assert_eq!(level(&f), Level::Bad);
         assert!(f[0].title.contains("CPU"));
     }
 
     #[test]
     fn software_avisa_antes_y_durante_la_emision() {
-        let f = diagnose(&metal(), &[], EncoderKind::H264Software, 0);
+        let f = diagnose(&gpu(), &[], EncoderKind::H264Software, 0);
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].action, Some(Fix::UseHardwareEncoder));
-        let enc = [EncoderStatus { canvas: Canvas::Main, kind: EncoderKind::H264Software, hardware: Some(false), detail: None }];
-        let f = diagnose(&metal(), &enc, EncoderKind::H264Software, 0);
+        let enc = [EncoderStatus { canvas: Canvas::Main, kind: EncoderKind::H264Software, hardware: Some(false), backend: None, detail: None }];
+        let f = diagnose(&gpu(), &enc, EncoderKind::H264Software, 0);
         assert_eq!(f.len(), 1, "el software elegido no es una caída a CPU");
         assert_eq!(level(&f), Level::Warn);
     }
 
     #[test]
     fn sin_metal_y_gpu_saturada() {
-        let mut gpu = metal();
+        let mut gpu = gpu();
         gpu.renderer = Renderer::Failed;
         gpu.utilization_avg = Some(97.);
         gpu.low_power_mode = true;
@@ -330,6 +361,7 @@ mod tests {
         assert!(f.iter().any(|f| f.why.contains("12 frames")));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn lee_el_uso_de_gpu() {
         // En cualquier Mac con GPU hay un IOAccelerator con estadísticas.

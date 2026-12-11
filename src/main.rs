@@ -13,6 +13,8 @@ mod logging;
 mod obs_import;
 mod selftest;
 mod twitch;
+#[cfg(target_os = "macos")]
+mod update;
 mod youtube;
 mod ui;
 
@@ -33,12 +35,19 @@ fn main() {
     }
     logging::init();
     log::info!(
-        "Midulive {} · macOS {} · {}",
+        "Midulive {} · {} {} · {}",
         env!("CARGO_PKG_VERSION"),
+        if cfg!(target_os = "macos") { "macOS" } else { "Linux" },
         platform::process::sysctl_string("kern.osproductversion").unwrap_or_default(),
         platform::process::sysctl_string("machdep.cpu.brand_string").unwrap_or_default(),
     );
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(target_os = "macos")]
+    if args.iter().any(|a| a == update::FINISH_FLAG) {
+        let code = update::finish(&args);
+        logging::flush();
+        std::process::exit(code);
+    }
     if args.iter().any(|a| a == "--import-obs") {
         std::process::exit(obs_import::cli(&args));
     }
@@ -47,11 +56,21 @@ fn main() {
         // (AVFoundation lo necesita para entregar muestras).
         std::thread::spawn(move || std::process::exit(selftest::run(&args)));
         // Las fuentes de navegador necesitan NSApplication (sin icono en el Dock).
-        if let Some(mtm) = objc2::MainThreadMarker::new() {
-            let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
-            app.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Accessory);
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(mtm) = objc2::MainThreadMarker::new() {
+                let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+                app.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Accessory);
+            }
+            objc2_core_foundation::CFRunLoop::run();
         }
-        objc2_core_foundation::CFRunLoop::run();
+        #[cfg(target_os = "linux")]
+        {
+            loop {
+                std::thread::park();
+            }
+        }
+        #[cfg(target_os = "macos")]
         return;
     }
     ui::run();

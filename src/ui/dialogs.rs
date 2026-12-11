@@ -139,6 +139,23 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
             .detach();
         }
         NewSource::Display | NewSource::Window | NewSource::Camera => {
+            #[cfg(target_os = "linux")]
+            if kind != NewSource::Camera && devices::wayland_session() {
+                // El portal ofrece su propio selector al arrancar cada captura.
+                let id = crate::config::new_id() as u32;
+                let (name, source) = match kind {
+                    NewSource::Display => (
+                        tr("Captura de pantalla", "Screen capture"),
+                        SourceKind::Display { display_id: id, show_cursor: true, uuid: None },
+                    ),
+                    _ => (
+                        tr("Captura de ventana", "Window capture"),
+                        SourceKind::Window { window_id: id, title: String::new() },
+                    ),
+                };
+                m.add_source(name.into(), source, cx);
+                return;
+            }
             if kind != NewSource::Camera && !devices::screen_permission() {
                 devices::request_screen_permission();
                 window.push_notification(
@@ -675,7 +692,10 @@ impl SourceEditor {
             })
         });
         // La enumeración puede tardar: se hace fuera del hilo de UI.
-        let screens_task = matches!(source.kind, SourceKind::Display { .. }).then(|| {
+        let enumerate_screens = matches!(source.kind, SourceKind::Display { .. });
+        #[cfg(target_os = "linux")]
+        let enumerate_screens = enumerate_screens && !devices::wayland_session();
+        let screens_task = enumerate_screens.then(|| {
             let load = cx.background_spawn(async { devices::list_shareable().displays });
             cx.spawn(async move |this, cx| {
                 let displays = load.await;
@@ -1436,6 +1456,15 @@ impl SourceEditor {
 
     /// Selector de pantalla y cursor de una captura de pantalla.
     fn screen_row(&self, display_id: u32, uuid: Option<&str>, cursor: bool, cx: &Context<Self>) -> Div {
+        let cursor = Switch::new("screen-cursor")
+            .small()
+            .label(tr("Mostrar cursor", "Show cursor"))
+            .checked(cursor)
+            .on_change(cx.listener(|this, on: &bool, _, cx| this.set_cursor(*on, cx)));
+        #[cfg(target_os = "linux")]
+        if devices::wayland_session() {
+            return row("Monitor", h_flex().gap_4().child(self.portal_picker(true, cx)).child(cursor), cx);
+        }
         let app: &App = cx;
         let muted = app.theme().muted_foreground;
         let current = self.screens.as_ref().map(|screens| screens.iter().find(|s| s.is(display_id, uuid)));
@@ -1474,11 +1503,6 @@ impl SourceEditor {
                 }
                 menu
             });
-        let cursor = Switch::new("screen-cursor")
-            .small()
-            .label(tr("Mostrar cursor", "Show cursor"))
-            .checked(cursor)
-            .on_change(cx.listener(|this, on: &bool, _, cx| this.set_cursor(*on, cx)));
         row(
             "Monitor",
             v_flex()
@@ -1487,6 +1511,29 @@ impl SourceEditor {
                 .when_some(detail, |el, detail| el.child(div().text_xs().text_color(muted).child(detail))),
             app,
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn portal_picker(&self, display: bool, cx: &Context<Self>) -> Button {
+        Button::new("portal-picker")
+            .outline()
+            .small()
+            .label(if display { tr("Elegir pantalla…", "Choose screen…") } else { tr("Elegir ventana…", "Choose window…") })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.main.update(cx, |m, cx| {
+                    let Some(source) = m.source_mut(this.source_id) else { return };
+                    let id = crate::config::new_id() as u32;
+                    match &mut source.kind {
+                        SourceKind::Display { display_id, uuid, .. } => {
+                            *display_id = id;
+                            *uuid = None;
+                        }
+                        SourceKind::Window { window_id, .. } => *window_id = id,
+                        _ => return,
+                    }
+                    m.scene_changed(cx);
+                }).ok();
+            }))
     }
 
     /// Quita el recorte y refleja la nueva geometría en todos los campos.
@@ -1824,6 +1871,10 @@ impl Render for SourceEditor {
             Some(SourceKind::Camera { device_id }) => Some(self.camera_row(device_id, cx)),
             Some(SourceKind::Display { display_id, show_cursor, uuid }) => {
                 Some(self.screen_row(*display_id, uuid.as_deref(), *show_cursor, cx))
+            }
+            #[cfg(target_os = "linux")]
+            Some(SourceKind::Window { .. }) if devices::wayland_session() => {
+                Some(row(tr("Ventana", "Window"), self.portal_picker(false, cx), cx))
             }
             _ => None,
         };

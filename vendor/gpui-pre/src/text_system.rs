@@ -604,8 +604,21 @@ impl TextSystem {
             if let Some(font_id) = lookup_font(font) {
                 Some(font_id)
             } else {
-                let font_id = self.fallback_font_stack.iter().find_map(lookup_font);
+                // The Linux backend maps this alias to IBM Plex Sans. If it
+                // isn't installed, try other UI families with the same style.
+                let system_alias = cfg!(target_os = "linux") && font.family.as_str() == ".SystemUIFont";
+                let system_font_id = if system_alias {
+                    ["Noto Sans", "Adwaita Sans", "Cantarell", "Ubuntu", "DejaVu Sans"]
+                        .into_iter()
+                        .find_map(|family| lookup_font(&Font { family: family.into(), ..font.clone() }))
+                } else {
+                    None
+                };
+                let font_id = system_font_id.or_else(|| self.fallback_font_stack.iter().find_map(lookup_font));
                 if let Some(font_id) = font_id {
+                    if system_alias {
+                        font_error = None;
+                    }
                     font_ids.with_upgraded(|font_ids| {
                         font_ids.insert(font.clone(), CachedFont::Fallback(font_id));
                     });

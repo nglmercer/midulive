@@ -93,7 +93,8 @@ fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
     let cpu = sysctl_string("machdep.cpu.brand_string").unwrap_or_else(|| "Apple Silicon".into());
     let total = sysctl_u64("hw.memsize").unwrap_or(0);
     let free = sysctl_u64("vm.page_free_count").unwrap_or(0).saturating_mul(sysctl_u64("hw.pagesize").unwrap_or(16384));
-    let (os_version_string, release) = objc2::rc::autoreleasepool(|_| {
+    #[cfg(target_os = "macos")]
+    let (os_version_string, release, os_name) = platform::autoreleasepool(|| {
         let info = objc2_foundation::NSProcessInfo::processInfo();
         let version = info.operatingSystemVersion();
         let release = match version.majorVersion {
@@ -102,8 +103,14 @@ fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
             26 => "Tahoe",
             _ => "unknown",
         };
-        (info.operatingSystemVersionString().to_string(), release)
+        (info.operatingSystemVersionString().to_string(), release, "macOS")
     });
+    #[cfg(target_os = "linux")]
+    let (os_version_string, release, os_name) = (
+        sysctl_string("kern.osproductversion").unwrap_or_else(|| "Linux".into()),
+        "linux",
+        "Linux",
+    );
     json!({
         "service": "IVS",
         "schema_version": "2025-01-25",
@@ -124,7 +131,7 @@ fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
             "gaming_features": null,
             "system": {
                 "version": os_version_string,
-                "name": "macOS",
+                "name": os_name,
                 "build": 0,
                 "release": release,
                 "revision": "",

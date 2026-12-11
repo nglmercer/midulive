@@ -72,19 +72,33 @@ impl Machine for System {
         if !Path::new(path).is_file() {
             return None;
         }
-        objc2::rc::autoreleasepool(|_| {
-            let (size, turn) = platform::av::Asset::open(path).video_geometry()?;
-            // Vídeos grabados en vertical: la transformación gira 90°.
-            let rotated = turn.b.abs() > 0.5 && turn.c.abs() > 0.5;
-            let (w, h) = if rotated { (size.height, size.width) } else { (size.width, size.height) };
-            (w > 0.0 && h > 0.0).then_some((w as f32, h as f32))
-        })
+        video_size_av(path)
     }
     fn countdown_size(&self, countdown: &Countdown) -> Option<(f32, f32)> {
         crate::engine::compositor::countdown_size(countdown)
     }
 }
 
+
+#[cfg(target_os = "macos")]
+fn video_size_av(path: &str) -> Option<(f32, f32)> {
+    platform::autoreleasepool(|| {
+        let (size, turn) = platform::av::Asset::open(path).video_geometry()?;
+        // Vídeos grabados en vertical: la transformación gira 90°.
+        let rotated = turn.b.abs() > 0.5 && turn.c.abs() > 0.5;
+        let (w, h) = if rotated { (size.height, size.width) } else { (size.width, size.height) };
+        (w > 0.0 && h > 0.0).then_some((w as f32, h as f32))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn video_size_av(_path: &str) -> Option<(f32, f32)> {
+    // La reproducción/sonda de archivos llegará con GStreamer o FFmpeg; no se
+    // inventa geometría mientras tanto.
+    None
+}
+
+#[cfg(target_os = "macos")]
 fn system_displays() -> Vec<ObsDisplay> {
     use objc2_core_graphics::{CGDisplayCopyDisplayMode, CGDisplayMode};
 
@@ -100,6 +114,12 @@ fn system_displays() -> Vec<ObsDisplay> {
             ObsDisplay { id, uuid, pixels }
         })
         .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn system_displays() -> Vec<ObsDisplay> {
+    // Los monitores se enumerarán mediante xdg-desktop-portal/PipeWire.
+    Vec::new()
 }
 
 /// Carpeta de configuración de OBS.
@@ -314,6 +334,8 @@ fn platform_for(hint: &str, server: &str) -> Platform {
         Platform::Instagram
     } else if host.contains("tiktok") || hint.contains("tiktok") {
         Platform::TikTok
+    } else if host.ends_with("facebook.com") || hint.contains("facebook") {
+        Platform::Facebook
     } else if host.ends_with("pscp.tv") || hint.contains("twitter") || words.contains(&"x") {
         Platform::X
     } else {
@@ -1459,6 +1481,8 @@ mod tests {
         assert_eq!(platform_for("Salida de X (Twitter)", "rtmp://fr.pscp.tv:80/x"), Platform::X);
         assert_eq!(platform_for("", "rtmp://lhr03.contribute.live-video.net/app"), Platform::Twitch);
         assert_eq!(platform_for("", "rtmps://fa723fc1b171.global-contribute.live-video.net"), Platform::Kick);
+        assert_eq!(platform_for("Facebook Live", "rtmps://live-api-s.facebook.com:443/rtmp/"), Platform::Facebook);
+        assert_eq!(platform_for("", "rtmps://live-api-s.facebook.com:443/rtmp/"), Platform::Facebook);
         assert_eq!(capture_fit((3840.0, 2160.0), (1920.0, 1080.0)), 0.5);
         let ini = Ini::parse("\u{feff}[A]\nk = v\n;c\n[B]\nn=2\nempty=\n");
         assert_eq!((ini.get("A", "k"), ini.num("B", "n"), ini.get("B", "empty")), (Some("v"), Some(2.0), None));

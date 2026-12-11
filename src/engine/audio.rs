@@ -1,6 +1,7 @@
 //! Mezclador de audio (48 kHz estéreo float) y codificador AAC-LC (AudioToolbox).
 
 use super::flv::{self, MediaPacket};
+use super::seams::AudioEncoderHandle;
 use super::voice::{ClipDetector, LIMITER_LOOKAHEAD, Limiter, VoiceChain};
 use anyhow::{Result, bail};
 use parking_lot::Mutex;
@@ -289,6 +290,10 @@ impl AudioInput {
         buf.one_sided = OneSided::default();
         buf.voice.reset();
         buf.clips.reset();
+        self.last_push_ns.store(0, Ordering::Relaxed);
+        for peak in &self.peak {
+            peak.store(0, Ordering::Relaxed);
+        }
         self.primed.store(false, Ordering::Relaxed);
     }
 
@@ -426,12 +431,14 @@ impl AudioInput {
         }
     }
 
+    #[cfg(any(target_os = "macos", test))]
     pub fn push_planar(&self, left: &[f32], right: &[f32], at: Instant) {
         self.reset_resampler_if_needed();
         let frames = left.len().min(right.len());
         self.push_with(frames, Some(at), |i| [left[i], right[i]]);
     }
 
+    #[cfg(target_os = "macos")]
     pub fn push_i16_interleaved(&self, samples: &[i16], channels: usize, at: Option<Instant>) {
         self.reset_resampler_if_needed();
         let s = |v: i16| v as f32 / 32768.0;
@@ -559,10 +566,10 @@ fn soft_clip(s: f32) -> f32 {
 pub use platform::aac::AacEncoder;
 
 /// Codificador AAC-LC a `rate` Hz para bloques de `BLOCK_FRAMES` frames estéreo a 48 kHz.
-fn aac_encoder(rate: u32, bitrate_kbps: u32) -> Result<AacEncoder> {
+fn aac_encoder(rate: u32, bitrate_kbps: u32) -> Result<AudioEncoderHandle> {
     let bitrate = bitrate_kbps.clamp(64, 320) * 1000;
     match AacEncoder::new(SAMPLE_RATE, rate, CHANNELS as u32, BLOCK_FRAMES as u32, bitrate) {
-        Ok(encoder) => Ok(encoder),
+        Ok(encoder) => Ok(Box::new(encoder)),
         Err(status) => bail!(
             "{}",
             trf!(
@@ -578,7 +585,7 @@ fn aac_encoder(rate: u32, bitrate_kbps: u32) -> Result<AacEncoder> {
 pub type AudioSinkFn = Box<dyn Fn(MediaPacket) + Send + Sync>;
 
 struct Encoding {
-    encoder: AacEncoder,
+    encoder: AudioEncoderHandle,
     sink: AudioSinkFn,
     started: Instant,
     /// Frecuencia del AAC. Las posiciones de abajo van en muestras a esta frecuencia.

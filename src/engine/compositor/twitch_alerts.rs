@@ -252,7 +252,7 @@ mod tests {
 
     #[test]
     fn alerts_stay_out_of_the_common_frame() {
-        objc2::rc::autoreleasepool(|_| {
+        platform::autoreleasepool(|| {
             let mut comp = Compositor::new(MetalResources::prepare().unwrap());
             comp.set_canvas(1920, 1080);
             let scene = scene();
@@ -289,7 +289,7 @@ mod tests {
 
     #[test]
     fn test_alerts_are_preview_only_and_ignore_the_filters() {
-        objc2::rc::autoreleasepool(|_| {
+        platform::autoreleasepool(|| {
             let mut comp = Compositor::new(MetalResources::prepare().unwrap());
             comp.set_canvas(1920, 1080);
             let mut scene = scene();

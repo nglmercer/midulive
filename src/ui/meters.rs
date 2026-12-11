@@ -43,6 +43,8 @@ const REDRAW_DB: f32 = 0.12;
 const PREVIEW_SLACK: Duration = Duration::from_millis(4);
 /// Un frame del preview más antiguo que esto ya no marca el ritmo.
 const PREVIEW_RECENT: Duration = Duration::from_millis(100);
+/// Umbral de señal para el estado del canal, por encima del suelo del vúmetro.
+const SIGNAL_DB: f32 = -55.;
 
 /// Pico lineal (0…1+) → dB FS, con suelo en `FLOOR_DB`.
 pub fn to_db(peak: f32) -> f32 {
@@ -117,8 +119,8 @@ pub struct Meters {
     engine: Engine,
     /// Nivel mostrado (dB): micro L/R, sistema L/R, máster L/R.
     pub db: [f32; 6],
-    pub mic_live: bool,
-    pub system_live: bool,
+    mic_live: bool,
+    system_live: bool,
     /// El micrófono llega recortado del dispositivo.
     pub mic_clipping: bool,
     /// Pico retenido de cada barra (dB).
@@ -130,7 +132,34 @@ pub struct Meters {
     last_preview: Option<Instant>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InputSignal {
+    #[default]
+    NoData,
+    Quiet,
+    Active,
+}
+
+impl InputSignal {
+    fn from_meter(live: bool, left: f32, right: f32) -> Self {
+        if !live {
+            Self::NoData
+        } else if left.max(right) >= SIGNAL_DB {
+            Self::Active
+        } else {
+            Self::Quiet
+        }
+    }
+}
+
 impl Meters {
+    pub fn input_signals(&self) -> [InputSignal; 2] {
+        [
+            InputSignal::from_meter(self.mic_live, self.db[0], self.db[1]),
+            InputSignal::from_meter(self.system_live, self.db[2], self.db[3]),
+        ]
+    }
+
     pub fn new(engine: Engine, cx: &mut Context<Self>) -> Self {
         let visible = engine.clone();
         cx.spawn(async move |this, cx| {
@@ -189,6 +218,7 @@ impl Meters {
         let dt = now.saturating_duration_since(self.last).as_secs_f32().min(0.1);
         self.last = now;
         let raw = self.engine.levels();
+        let previous_signals = self.input_signals();
         let peaks = [raw.mic.0, raw.mic.1, raw.system.0, raw.system.1, raw.master.0, raw.master.1];
         let mut changed = self.mic_live != raw.mic_live
             || self.system_live != raw.system_live
@@ -200,6 +230,7 @@ impl Meters {
             *held = hold(*held, to_db(peak), dt);
             *shown = follow(*shown, *held, dt);
         }
+        changed |= previous_signals != self.input_signals();
         // Sólo se repinta si el cambio se nota; en silencio no hay repintados.
         changed |= self.db.iter().zip(&self.drawn).any(|(db, drawn)| {
             (db - drawn).abs() >= REDRAW_DB || (*db == FLOOR_DB) != (*drawn == FLOOR_DB)
@@ -213,9 +244,17 @@ impl Meters {
 
 #[cfg(test)]
 mod tests {
+    use super::InputSignal;
     use super::{FLOOR_DB, RELEASE_DB_PER_SEC, follow, fraction, hold, mix, palette, segments, to_db};
     use super::{INTERVAL, PREVIEW_RECENT, PREVIEW_SLACK, next_due};
     use std::time::Instant;
+
+    #[test]
+    fn input_status_distinguishes_samples_in_silence_from_missing_samples() {
+        assert_eq!(InputSignal::from_meter(false, -10., -10.), InputSignal::NoData);
+        assert_eq!(InputSignal::from_meter(true, FLOOR_DB, FLOOR_DB), InputSignal::Quiet);
+        assert_eq!(InputSignal::from_meter(true, FLOOR_DB, -18.), InputSignal::Active);
+    }
 
     /// Con frames del preview recientes, el temporizador espera un poco más para
     /// que la lectura vaya en el repintado del siguiente frame; sin ellos, su ritmo normal.

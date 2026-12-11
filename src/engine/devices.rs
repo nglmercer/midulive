@@ -314,11 +314,7 @@ pub struct WindowInfo {
     pub height: u32,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct DeviceInfo {
-    pub id: String,
-    pub name: String,
-}
+pub use platform::audio_devices::DeviceInfo;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ShareableContent {
@@ -329,7 +325,7 @@ pub struct ShareableContent {
 /// Lista pantallas y ventanas capturables. Bloquea como mucho ~3 s; llamar fuera del hilo de UI.
 pub fn list_shareable() -> ShareableContent {
     let (tx, rx) = crossbeam_channel::bounded(1);
-    platform::capture::fetch_shareable(move |content| {
+    platform::capture::fetch_shareable(true, move |content| {
         let mut out = ShareableContent::default();
         if let Some(content) = content {
             for display in content.displays() {
@@ -369,7 +365,7 @@ pub fn list_shareable() -> ShareableContent {
 /// `CGDirectDisplayID`. AppKit sólo se consulta en el hilo principal; fuera de él, vacío.
 pub fn display_names() -> HashMap<u32, String> {
     let Some(mtm) = MainThreadMarker::new() else { return HashMap::new() };
-    objc2::rc::autoreleasepool(|_| {
+    platform::autoreleasepool(|| {
         let key = NSString::from_str("NSScreenNumber");
         NSScreen::screens(mtm)
             .iter()
@@ -416,6 +412,20 @@ pub fn name_from_unique_id(id: &str) -> Option<String> {
 
 // ---------- Captura de pantalla / ventana / audio del sistema ----------
 
+/// Ajustes → General → «Ocultar las notificaciones». Es de todo el proceso
+/// (sólo hay un motor) y las capturas en marcha lo siguen al momento.
+static HIDE_NOTIFICATIONS: AtomicBool = AtomicBool::new(true);
+
+/// Oculta (o deja de ocultar) los avisos de macOS en las capturas de pantalla y
+/// del audio del sistema, también en las que ya están en marcha.
+pub fn set_hide_notifications(on: bool) {
+    HIDE_NOTIFICATIONS.store(on, Ordering::Relaxed);
+}
+
+/// Cada cuántas vueltas de la vigilancia (de 100 ms) se mira si el Centro de
+/// notificaciones se ha reiniciado.
+const NOTIFICATION_CENTER_CHECK: u32 = 20;
+
 #[derive(Clone, Debug)]
 pub enum ScreenTarget {
     Display { display: super::capture::DisplayRef, cursor: bool },
@@ -448,6 +458,7 @@ fn build_stream(
     cancelled: Arc<AtomicBool>,
     health: Arc<ScreenHealth>,
     stall_at: Option<Instant>,
+    hide_notifications: bool,
 ) -> Option<ScreenStream> {
     let audio_only = matches!(target, ScreenTarget::SystemAudio);
     let options = StreamOptions {
@@ -465,6 +476,7 @@ fn build_stream(
         // Nunca otra pantalla en lugar de la elegida: podría enseñar en directo
         // lo que no se quiere enseñar. Si no está, se espera a que vuelva.
         exact_display: true,
+        hide_notifications,
     };
     let slot = if audio_only { None } else { slot };
     let sink = Arc::new(Sink { slot, audio, seen: None, cancelled, stall_at, health: Some(health) });
@@ -543,9 +555,14 @@ impl ScreenCapture {
                     static SCREEN_STALL: AtomicBool = AtomicBool::new(false);
                     let stall_at = active.is_some().then(|| take_fault("screen-stall", &SCREEN_STALL)).flatten()
                         .map(|after| Instant::now() + after);
-                    platform::capture::fetch_shareable(move |content| {
+                    // Una ventana sola no enseña los avisos: sólo se ocultan al capturar
+                    // la pantalla entera o el audio del sistema. Los procesos se miran
+                    // antes de pedir el contenido: si se reinicia entre medias, se nota.
+                    let hide = !matches!(target, ScreenTarget::Window(_)) && HIDE_NOTIFICATIONS.load(Ordering::Relaxed);
+                    let notification_pids = if hide { platform::capture::notification_center_pids() } else { Vec::new() };
+                    platform::capture::fetch_shareable(!hide, move |content| {
                         let stream = content.and_then(|content| {
-                            build_stream(content, &target2, slot2.clone(), audio2.clone(), (canvas_w, canvas_h), (interval, fps), cancelled3.clone(), health2.clone(), stall_at)
+                            build_stream(content, &target2, slot2.clone(), audio2.clone(), (canvas_w, canvas_h), (interval, fps), cancelled3.clone(), health2.clone(), stall_at, hide)
                         });
                         let _ = tx.try_send(stream);
                     });
@@ -567,11 +584,15 @@ impl ScreenCapture {
                         // Sigue a los consumidores (a los fps del lienzo mientras se usan
                         // los frames y a 1 fps mientras no) y vigila que siga en marcha.
                         let mut user_stopped = false;
+                        // Hay que rehacer el filtro de los avisos: se reabre sin esperar.
+                        let mut refilter = false;
+                        let mut ticks = 0u32;
                         let started_at = Instant::now();
                         static SCREEN_STOP: AtomicBool = AtomicBool::new(false);
                         let simulated_stop = active.is_some().then(|| take_fault("screen-stop", &SCREEN_STOP)).flatten();
                         while !cancelled2.load(Ordering::Relaxed) {
                             std::thread::sleep(Duration::from_millis(100));
+                            ticks = ticks.wrapping_add(1);
                             let simulated = simulated_stop.is_some_and(|after| started_at.elapsed() >= after);
                             if simulated && simulated_stop.is_some() {
                                 log::warn!("Fallo simulado: el sistema detiene la captura de {target:?}");
@@ -627,6 +648,22 @@ impl ScreenCapture {
                                     break;
                                 }
                             }
+                            // Se ha cambiado la opción de ocultar los avisos o se ha reiniciado
+                            // el Centro de notificaciones (el filtro va por proceso).
+                            if !user_stopped && !matches!(target, ScreenTarget::Window(_)) {
+                                let wanted = HIDE_NOTIFICATIONS.load(Ordering::Relaxed);
+                                let restarted = wanted
+                                    && ticks.is_multiple_of(NOTIFICATION_CENTER_CHECK)
+                                    && platform::capture::notification_center_pids() != notification_pids;
+                                if wanted != hide || restarted {
+                                    log::info!("Se rehace el filtro de los avisos de {target:?} (ocultos: {wanted})");
+                                    if let Some(stream) = running2.lock().take() {
+                                        stream.stop();
+                                    }
+                                    refilter = true;
+                                    break;
+                                }
+                            }
                             let Some(active) = &active else { continue };
                             let now_active = active.load(Ordering::Relaxed);
                             if now_active == was_active {
@@ -643,6 +680,9 @@ impl ScreenCapture {
                             return;
                         }
                         reopening = true;
+                        if refilter {
+                            continue;
+                        }
                         failed_reopens = if started_at.elapsed() > Duration::from_secs(30) { 0 } else { failed_reopens + 1 };
                         let wait = Duration::from_millis(500 << failed_reopens.min(5)).min(Duration::from_secs(10));
                         let until = Instant::now() + wait;
@@ -746,7 +786,7 @@ impl AvCapture {
                 let stall = if video { take_fault("camera-stall", &CAMERA_STALL) } else { take_fault("mic-stall", &MIC_STALL) };
                 let stall_at = stall.map(|after| Instant::now() + after);
                 let sink = Arc::new(Sink { slot, audio, seen: Some(seen.clone()), cancelled: cancelled.clone(), stall_at, health: None });
-                let session = objc2::rc::autoreleasepool(|_| {
+                let session = platform::autoreleasepool(|| {
                     CaptureSession::build(
                         video,
                         canvas,

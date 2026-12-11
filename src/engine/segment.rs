@@ -57,7 +57,7 @@ fn run(input: Arc<FrameSlot>, output: Arc<MaskedSlot>, stop: Arc<AtomicBool>, fa
         if !active.load(Ordering::Relaxed) {
             continue;
         }
-        objc2::rc::autoreleasepool(|_| {
+        platform::autoreleasepool(|| {
             let mask = match segmenter.segment(&frame.0) {
                 Ok(mask) => mask,
                 Err(error) => {

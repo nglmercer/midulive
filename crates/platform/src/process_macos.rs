@@ -110,12 +110,31 @@ pub fn sysctl_u64(name: &str) -> Option<u64> {
     }
 }
 
+/// Si sigue en marcha el proceso `pid` (también si es de otro usuario).
+pub fn is_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: la señal 0 no se envía: kill sólo comprueba si el proceso existe
+    // y si se le podría mandar una. `pid` es positivo, así que no apunta a un grupo.
+    let found = unsafe { libc::kill(pid, 0) } == 0;
+    found || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
 /// Actividad de `NSProcessInfo`: dura lo que el valor.
 pub struct Activity(Retained<ProtocolObject<dyn NSObjectProtocol>>);
 
 impl Activity {
-    pub fn begin(options: NSActivityOptions, reason: &NSString) -> Self {
-        objc2::rc::autoreleasepool(|_| Self(NSProcessInfo::processInfo().beginActivityWithOptions_reason(options, reason)))
+    /// Marca una actividad de grabación/transmisión con plazos de audio/vídeo.
+    /// `keep_display` impide también que se apague la pantalla mientras se captura.
+    pub fn begin_live(reason: &str, keep_display: bool) -> Self {
+        let mut options = NSActivityOptions::UserInitiated | NSActivityOptions::LatencyCritical;
+        if keep_display {
+            options |= NSActivityOptions::IdleDisplaySleepDisabled;
+        }
+        let reason = NSString::from_str(reason);
+        objc2::rc::autoreleasepool(|_| Self(NSProcessInfo::processInfo().beginActivityWithOptions_reason(options, &reason)))
     }
 }
 

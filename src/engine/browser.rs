@@ -252,7 +252,7 @@ fn open_page(id: u64, source: &BrowserSource, slot: Arc<FrameSlot>, health: Page
         let (slot, last, busy, alive) = (slot.clone(), last.clone(), busy.clone(), alive_cb.clone());
         DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(DispatchQoS::UserInitiated))
             .exec_async(move || {
-                objc2::rc::autoreleasepool(|_| {
+                platform::autoreleasepool(|| {
                     if alive.load(Ordering::Acquire)
                         && let Some(frame) = draw(&cg, &pool)
                     {

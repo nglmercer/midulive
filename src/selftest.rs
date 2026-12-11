@@ -4,9 +4,10 @@
 //! [--resync] resincroniza dos veces durante la emisión de prueba.
 //! [--chat MS] añade la fuente «Chat» con un mensaje cada MS milisegundos (0 = sin mensajes).
 //! [--browser URL] [--effects] [--remove-bg] [--vertical] [--transition] [--snapshot RUTA.png]
+//! [--show-notifications] captura la pantalla sin ocultar los avisos de macOS.
 
 use crate::config::{Config, Destination, EncoderKind, Platform, Scene, Source, SourceKind};
-use crate::engine::Engine;
+use crate::engine::{Engine, FrameHealth};
 use std::time::Duration;
 
 pub fn run(args: &[String]) -> i32 {
@@ -25,6 +26,8 @@ pub fn run(args: &[String]) -> i32 {
     config.output.record_dir = std::env::temp_dir().join("midulive-selftest").to_string_lossy().to_string();
     config.audio.mic_enabled = false;
     config.audio.system_enabled = false;
+    // Para comparar el coste de ocultar los avisos de macOS en la captura.
+    config.hide_notifications = !args.iter().any(|a| a == "--show-notifications");
     if args.iter().any(|a| a == "--hevc") {
         config.output.encoder = EncoderKind::HevcHardware;
     }
@@ -97,6 +100,7 @@ pub fn run(args: &[String]) -> i32 {
         println!("contenido: {:#?}", devices::list_shareable());
         println!("cámaras: {:?}", devices::list_cameras());
         println!("micrófonos: {:?}", devices::list_microphones());
+        println!("salidas de audio: {:?}", platform::audio_devices::playback_devices());
         return 0;
     }
     if args.iter().any(|a| a == "--display") {
@@ -341,6 +345,10 @@ pub fn run(args: &[String]) -> i32 {
     println!("preview={preview:?} bitrates={:?}", engine.stats().bitrates);
     let health = engine.frame_health(&config.scenes[0]);
     println!("estado de las fuentes: {health:?}");
+    let missing_capture = config.scenes[0].sources.iter().find(|source| {
+        matches!(source.kind, SourceKind::Display { .. } | SourceKind::Window { .. })
+            && !health.iter().any(|(id, status)| *id == source.id && *status != FrameHealth::Missing)
+    });
     if let Some(path) = &snapshot {
         save_png(engine.preview_frame(preview_canvas), path);
     }
@@ -353,6 +361,11 @@ pub fn run(args: &[String]) -> i32 {
         return 1;
     }
     println!("ARCHIVO {}", path.display());
+    engine.shutdown();
+    if let Some(source) = missing_capture {
+        eprintln!("FALLO: la fuente «{}» no entregó imágenes", source.name);
+        return 1;
+    }
     0
 }
 
@@ -362,7 +375,7 @@ fn save_png(frame: Option<crate::engine::sys::PixelBuffer>, path: &str) {
         eprintln!("sin frame para {path}");
         return;
     };
-    objc2::rc::autoreleasepool(|_| {
+    platform::autoreleasepool(|| {
         match platform::ci::write_png(&frame, path) {
             Ok(()) => println!("PNG {path}"),
             Err(e) => eprintln!("no se pudo guardar {path}: {e}"),

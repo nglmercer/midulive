@@ -1,62 +1,51 @@
-name: Release
+name: Linux release package
 
-# Cada commit «chore(release): vX.Y.Z» que llega a main (lo crea scripts/release.sh)
-# publica esa versión: compila la app, crea la etiqueta vX.Y.Z y la release con el
-# zip, su SHA-256 y las notas de los commits desde la versión anterior.
 on:
   push:
     branches: [main]
 
 permissions:
-  contents: write
-
-concurrency:
-  group: release
-  cancel-in-progress: false
+  contents: read
 
 jobs:
-  release:
+  build-linux:
     if: startsWith(github.event.head_commit.message, 'chore(release):')
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Check version
-        id: version
+      - name: Install Linux dependencies
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          subject=$(git log -1 --format=%s)
-          if [ "$subject" != "chore(release): v$version" ]; then
-            echo "::error::El commit es «$subject», pero Cargo.toml dice $version"
-            exit 1
-          fi
-          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
-            echo "::error::v$version ya está publicada"
-            exit 1
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang libclang-dev pkg-config nasm python3-pil dpkg-dev \
+            libpipewire-0.3-dev libspa-0.2-dev libpulse-dev libv4l-dev libvulkan-dev \
+            libasound2-dev libwayland-dev libx11-dev libxcb1-dev libxkbcommon-dev libwebkit2gtk-4.1-dev ffmpeg \
+            libavcodec-dev libavutil-dev \
+            libxkbcommon-x11-dev libxcb-xkb-dev libxcb-randr0-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xinerama0-dev libxcursor-dev \
+            libxi-dev libxrandr-dev libxss-dev libegl1-mesa-dev libgl1-mesa-dev
 
       - uses: dtolnay/rust-toolchain@stable
-
       - uses: Swatinem/rust-cache@v2
+
+      - name: Validate selftest
+        env:
+          MIDULIVE_TWITCH_CLIENT_ID: ${{ secrets.MIDULIVE_TWITCH_CLIENT_ID }}
+          MIDULIVE_YOUTUBE_CLIENT_ID: ${{ secrets.MIDULIVE_YOUTUBE_CLIENT_ID }}
+          MIDULIVE_YOUTUBE_CLIENT_SECRET: ${{ secrets.MIDULIVE_YOUTUBE_CLIENT_SECRET }}
+        run: cargo run -- --selftest --secs 2 --software
 
       - name: Build and package
         env:
           MIDULIVE_TWITCH_CLIENT_ID: ${{ secrets.MIDULIVE_TWITCH_CLIENT_ID }}
           MIDULIVE_YOUTUBE_CLIENT_ID: ${{ secrets.MIDULIVE_YOUTUBE_CLIENT_ID }}
           MIDULIVE_YOUTUBE_CLIENT_SECRET: ${{ secrets.MIDULIVE_YOUTUBE_CLIENT_SECRET }}
-        run: ./scripts/package.sh
+        run: ./scripts/package-linux.sh
 
-      - name: Publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          zip="dist/Midulive-$VERSION-macos-arm64.zip"
-          gh release create "v$VERSION" "$zip" "$zip.sha256" \
-            --target "$GITHUB_SHA" \
-            --title "Midulive $VERSION" \
-            --notes-file dist/release-notes.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-dist
+          path: dist/*.deb*
+          if-no-files-found: error

@@ -135,7 +135,7 @@ impl Feed {
         let (tx, rx) = sync_channel(1);
         self.job = Some(rx);
         DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(DispatchQoS::Utility)).exec_async(move || {
-            let _ = tx.send(objc2::rc::autoreleasepool(|_| build(style, size, &messages, live, shown, rows)));
+            let _ = tx.send(platform::autoreleasepool(|| build(style, size, &messages, live, shown, rows)));
         });
     }
 
@@ -429,7 +429,7 @@ mod tests {
     /// Una columna a partir de la anterior, en el mismo hilo.
     fn next(previous: Option<Column>, style: &ChatFeed, messages: &[ChatMessage], live: bool) -> Column {
         let (shown, rows) = previous.map_or((None, Vec::new()), |c| (Some((c.keys, c.sample)), c.rows));
-        objc2::rc::autoreleasepool(|_| build(style.clone(), (400, 300), messages, live, shown, rows))
+        platform::autoreleasepool(|| build(style.clone(), (400, 300), messages, live, shown, rows))
     }
 
     #[test]
@@ -543,7 +543,7 @@ mod tests {
         let dir = std::env::var("MIDULIVE_CHAT_PNG").expect("MIDULIVE_CHAT_PNG");
         for (name, preset) in ChatFeed::PRESETS {
             let style = ChatFeed::default().with_preset(preset);
-            let column = objc2::rc::autoreleasepool(|_| build(style.clone(), (538, 648), &[], false, None, Vec::new()));
+            let column = platform::autoreleasepool(|| build(style.clone(), (538, 648), &[], false, None, Vec::new()));
             platform::ci::write_png(column.buffer.as_ref().unwrap(), &format!("{dir}/{name}.png")).unwrap();
         }
         let style = ChatFeed::default();

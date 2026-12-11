@@ -32,6 +32,15 @@ use objc2_core_video::{
 };
 use std::ptr::NonNull;
 
+/// FourCC compatible con `kCVPixelFormatType_32BGRA`.
+pub const PIXEL_FORMAT_32BGRA: u32 = u32::from_be_bytes(*b"BGRA");
+/// FourCC compatible con `kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange` ('420v').
+pub const PIXEL_FORMAT_NV12_VIDEO_RANGE: u32 = u32::from_be_bytes(*b"420v");
+/// FourCC compatible con `kCVPixelFormatType_420YpCbCr8BiPlanarFullRange` ('420f').
+pub const PIXEL_FORMAT_NV12_FULL_RANGE: u32 = u32::from_be_bytes(*b"420f");
+/// FourCC compatible con `kCVPixelFormatType_OneComponent8` ('L008').
+pub const PIXEL_FORMAT_R8: u32 = u32::from_be_bytes(*b"L008");
+
 /// CVPixelBuffer con conteo de referencias, compartible entre hilos.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PixelBuffer(pub CFRetained<CVPixelBuffer>);

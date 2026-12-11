@@ -10,10 +10,13 @@ publish = false
 name = "platform"
 
 [dependencies]
-block2 = "0.6.2"
-dispatch2 = "0.3.1"
 libc = "0.2.191"
 log = "0.4.35"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+cpal = "0.18.2"
+dispatch2 = "0.3.1"
 objc2 = "0.6"
 objc2-app-kit = "0.3"
 objc2-audio-toolbox = "0.3"
@@ -32,3 +35,31 @@ objc2-screen-capture-kit = "0.3"
 objc2-video-toolbox = "0.3"
 objc2-vision = { version = "0.3", features = ["objc2-core-video", "objc2-core-foundation"] }
 objc2-web-kit = { version = "0.3", features = ["block2", "objc2-app-kit", "objc2-core-foundation"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+v4l = "0.14.0"
+cpal = { version = "0.18.2", features = ["pulseaudio"] }
+pipewire-sys = "0.8.0"
+libspa-sys = "0.8.0"
+ashpd = { version = "0.14.3", default-features = false, features = ["screencast", "tokio"] }
+soundkit-aac = "0.14.0"
+openh264 = "0.9.10"
+rusty_nvenc = "0.6.0"
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "time", "net"] }
+x11rb = { version = "0.13.2", default-features = false, features = ["randr", "xfixes"] }
+ash = { version = "0.38.0", default-features = false, features = ["loaded"] }
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "vulkan", "wgsl", "parking_lot"] }
+wgpu-hal = { version = "30.0.2", default-features = false, features = ["vulkan"] }
+gpu-video = { path = "../../vendor/gpu-video" }
+gtk = "0.19.0"
+webkit2gtk = { version = "3.1.0", features = ["v2_40"] }
+glib = "0.22.0"
+cairo-rs = "0.22.0"
+serde_json = "1.0.154"
+pollster = "0.4.0"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+
+[build-dependencies]
+cc = "1.11.2"
+pkg-config = "0.3.34"

@@ -18,8 +18,8 @@ accepted = [
     "CDLA-Permissive-2.0",
     "MPL-2.0",
 ]
-# Solo lo que se compila para la app (macOS).
-targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+# Solo lo que se compila para la app (macOS/Linux).
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]
 ignore-dev-dependencies = true
 ignore-build-dependencies = true
 # Los crates propios (publish = false) no son de terceros.

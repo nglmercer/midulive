@@ -538,7 +538,7 @@ impl VideoEncoder {
         let kbps = self.bitrate_kbps();
         let rebuild = move || {
             platform::process::set_thread_qos(platform::process::ThreadQos::UserInitiated);
-            let opened = objc2::rc::autoreleasepool(|_| open_session(&cfg, input_size, kbps, &ctx));
+            let opened = platform::autoreleasepool(|| open_session(&cfg, input_size, kbps, &ctx));
             match opened {
                 Ok(opened) => {
                     let old = install(&shared, &ctx, opened);

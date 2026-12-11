@@ -10,6 +10,7 @@ use crate::engine::enhanced::{self, CanvasInfo, EnhancedState, Interleaver, Plan
 use crate::engine::flv::{self, StreamInfo};
 use crate::engine::gpu::EncoderStatus;
 use crate::engine::output::{BroadcastOptions, Broadcaster, DestState};
+use crate::engine::seams::VideoEncoderHandle;
 use crate::engine::video_encoder::{KeyframeClock, KeyframeRequester, VideoEncoder, VideoEncoderConfig};
 use crate::engine::{DestStats, Stats};
 use crate::i18n::tr;
@@ -34,7 +35,7 @@ pub(super) struct Enhanced {
 
 struct Track {
     canvas: Canvas,
-    encoder: Arc<VideoEncoder>,
+    encoder: VideoEncoderHandle,
     kind: EncoderKind,
     width: u32,
     height: u32,
@@ -60,7 +61,7 @@ pub(super) struct Shared {
 /// Codificadores que alimenta cada lienzo, con cada cuántos frames y si son de
 /// Twitch (reciben también las fuentes que sólo salen en Twitch), y el tamaño al
 /// que se compone.
-pub(super) type CanvasEncoders = [Option<(Vec<(Arc<VideoEncoder>, u32, bool)>, (u32, u32))>; 2];
+pub(super) type CanvasEncoders = [Option<(Vec<(VideoEncoderHandle, u32, bool)>, (u32, u32))>; 2];
 
 impl Enhanced {
     pub(super) fn uses_vertical(&self) -> bool {
@@ -289,6 +290,7 @@ impl Engine {
                 profile: t.profile,
                 rate_control: RateControl::Cbr,
                 real_time: true,
+                #[cfg(target_os = "macos")]
                 quality: None,
             };
             let sink_hub = hub.clone();
@@ -414,6 +416,10 @@ impl Engine {
                     canvas: t.canvas,
                     kind: t.kind,
                     hardware: t.encoder.hardware(),
+                    #[cfg(target_os = "linux")]
+                    backend: t.encoder.backend_name(),
+                    #[cfg(target_os = "macos")]
+                    backend: None,
                     detail: Some(format!("Twitch {}×{}", t.width, t.height)),
                 });
             }
@@ -643,6 +649,7 @@ pub(super) mod tests {
 
     /// De punta a punta: motor real (compositor + VideoToolbox) enviando tres
     /// calidades por una conexión multipista a un servidor RTMP local.
+    #[cfg_attr(target_os = "linux", ignore = "requiere HEVC por hardware; pendiente VAAPI/Vulkan Video")]
     #[test]
     fn multitrack_end_to_end() {
         let config = stream_config();
