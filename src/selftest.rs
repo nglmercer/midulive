@@ -11,6 +11,15 @@ use crate::engine::{Engine, FrameHealth};
 use std::time::Duration;
 
 pub fn run(args: &[String]) -> i32 {
+    if args.iter().any(|arg| arg == "--noise-filter") {
+        #[cfg(feature = "noise-filter")]
+        return check_noise_filter();
+        #[cfg(not(feature = "noise-filter"))]
+        {
+            eprintln!("{}", crate::i18n::tr("Esta compilación no incluye el filtro de ruido.", "This build has no noise filter."));
+            return 1;
+        }
+    }
     let mut config = Config::default();
     let (width, height, fps, kbps) = if args.iter().any(|a| a == "--1080p60") {
         (1920, 1080, 60, 6000)
@@ -367,6 +376,22 @@ pub fn run(args: &[String]) -> i32 {
         return 1;
     }
     0
+}
+
+#[cfg(feature = "noise-filter")]
+fn check_noise_filter() -> i32 {
+    use crate::engine::audio;
+    use crate::i18n::tr;
+
+    println!("{}", tr("Prueba de RNNoise con ruido sintético en la mezcla final.", "RNNoise test with synthetic noise in the final mix."));
+    let (mic_dry, mic_wet, system_change) = audio::measure_noise_filter();
+    let reduction = mic_dry - mic_wet;
+    println!("{}", trf!(
+        "Micrófono de {mic_dry:.1} a {mic_wet:.1} dBFS RMS ({reduction:.1} dB de reducción).",
+        "Microphone from {mic_dry:.1} to {mic_wet:.1} dBFS RMS ({reduction:.1} dB reduction)."
+    ));
+    println!("{}", trf!("Cambio en el audio del sistema de {system_change:.2} dB.", "System audio change of {system_change:.2} dB."));
+    i32::from(reduction < 6.0 || system_change != 0.0)
 }
 
 /// Guarda un frame (NV12 o BGRA) como PNG.

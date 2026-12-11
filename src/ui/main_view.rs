@@ -156,8 +156,6 @@ impl AudioDeviceProbe {
 pub struct MainView {
     pub config: Config,
     pub engine: Engine,
-    #[cfg(feature = "noise-filter")]
-    noise_filter_status: crate::engine::noise_filter::Status,
     pub selected: Option<u64>,
     pub stats: Stats,
     /// Micrófonos conectados y el predeterminado del sistema (se refrescan cada segundo).
@@ -300,8 +298,6 @@ impl MainView {
         let audio_devices = AudioDeviceProbe::read();
         let mut this = Self {
             config,
-            #[cfg(feature = "noise-filter")]
-            noise_filter_status: engine.mixer().mic_noise_filter_status(),
             engine,
             selected: None,
             stats: Stats::default(),
@@ -383,12 +379,6 @@ impl MainView {
             || stats.frames_failed != self.stats.frames_failed
             || audio_devices_changed
             || running != self.running_countdowns;
-        #[cfg(feature = "noise-filter")]
-        let changed = {
-            let status = self.engine.mixer().mic_noise_filter_status();
-            let filter_changed = std::mem::replace(&mut self.noise_filter_status, status) != status;
-            changed || filter_changed
-        };
         self.stats = stats;
         self.running_countdowns = running;
         if self.save_failed.swap(false, std::sync::atomic::Ordering::AcqRel) {
