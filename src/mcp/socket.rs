@@ -1,0 +1,159 @@
+//! Puente Unix privado entre el proceso stdio y la app abierta.
+
+use super::{ToolResult, read_request, tools::Command};
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, BufReader, Write};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const SETUP_HINT: &str = "Open Midulive with --enable-mcp on the same profile.";
+const SOCKET_NAME: &str = "control.sock";
+
+pub(crate) struct Request {
+    pub(crate) command: Command,
+    pub(crate) reply: std::sync::mpsc::Sender<ToolResult>,
+}
+
+fn socket_dir() -> PathBuf {
+    crate::config::Config::path().with_file_name("mcp")
+}
+
+pub(super) fn call(name: &str, arguments: &Value) -> ToolResult {
+    let path = socket_dir().join(SOCKET_NAME);
+    call_app(&path, name, arguments).map_err(|error| format!("{error:#}"))?
+}
+
+fn call_app(socket: &Path, name: &str, arguments: &Value) -> Result<ToolResult> {
+    let mut stream = UnixStream::connect(socket).context(SETUP_HINT)?;
+    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    writeln!(stream, "{}", json!({"name":name,"arguments":arguments}))?;
+    serde_json::from_reader(BufReader::new(stream)).context("Could not read Midulive's reply")
+}
+
+pub(crate) fn listen() -> Result<async_channel::Receiver<Request>> {
+    let (listener, lock) = bind(&socket_dir())?;
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::Builder::new()
+        .name("midulive-mcp".into())
+        .spawn(move || {
+            let _lock = lock;
+            for stream in listener.incoming() {
+                let result = stream
+                    .map_err(anyhow::Error::from)
+                    .and_then(|stream| serve_call(stream, &tx));
+                if tx.is_closed() {
+                    break;
+                }
+                if let Err(error) = result {
+                    log::debug!("MCP: {error:#}");
+                }
+            }
+        })?;
+    Ok(rx)
+}
+
+fn bind(dir: &Path) -> Result<(UnixListener, File)> {
+    if let Err(error) = DirBuilder::new().recursive(true).mode(0o700).create(dir) {
+        return Err(error).context("Could not create the MCP socket directory");
+    }
+    let metadata = fs::symlink_metadata(dir)?;
+    anyhow::ensure!(
+        metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0,
+        "MCP socket directory must be private: {}",
+        dir.display()
+    );
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("lock"))?;
+    lock.try_lock()
+        .context("Another Midulive instance already has MCP enabled for this profile")?;
+
+    let socket = dir.join(SOCKET_NAME);
+    match fs::symlink_metadata(&socket) {
+        Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(&socket)?,
+        Ok(_) => anyhow::bail!("MCP socket path is occupied: {}", socket.display()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok((UnixListener::bind(socket)?, lock))
+}
+
+fn serve_call(mut stream: UnixStream, tx: &async_channel::Sender<Request>) -> Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    let mut line = String::new();
+    if read_request(&mut BufReader::new(&stream), &mut line)? {
+        let result = match serde_json::from_str(&line) {
+            Ok(command) => {
+                let (reply, response) = std::sync::mpsc::channel();
+                tx.send_blocking(Request { command, reply })?;
+                response.recv()?
+            }
+            Err(error) => Err(format!("Invalid tool arguments: {error}")),
+        };
+        serde_json::to_writer(&mut stream, &result)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::handle;
+
+    #[test]
+    fn stdio_dispatches_a_tool_through_the_private_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("mcp");
+        let socket = private.join(SOCKET_NAME);
+        let (listener, lock) = bind(&private).unwrap();
+        assert!(bind(&private).is_err());
+        let (tx, rx) = async_channel::bounded(1);
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                serve_call(stream.unwrap(), &tx).unwrap();
+            }
+            drop(lock);
+        });
+        let app = std::thread::spawn(move || {
+            let request = rx.recv_blocking().unwrap();
+            let Command::SetScene { scene_id } = request.command else {
+                panic!("expected set_scene");
+            };
+            assert_eq!(scene_id, "15");
+            request
+                .reply
+                .send(Ok(json!({"active_scene_id":"15"})))
+                .unwrap();
+        });
+        let invalid = handle(
+            r#"{"jsonrpc":"2.0","id":"invalid","method":"tools/call","params":{"name":"set_scene","arguments":{"scene_id":15}}}"#,
+            |name, args| call_app(&socket, name, args).unwrap(),
+        ).unwrap();
+        assert_eq!(invalid["result"]["isError"], true);
+
+        let response = handle(
+            r#"{"jsonrpc":"2.0","id":"switch","method":"tools/call","params":{"name":"set_scene","arguments":{"scene_id":"15"}}}"#,
+            |name, args| call_app(&socket, name, args).unwrap(),
+        ).unwrap();
+        assert_eq!(response["id"], "switch");
+        assert_eq!(
+            response["result"]["content"][0]["text"],
+            r#"{"active_scene_id":"15"}"#
+        );
+        server.join().unwrap();
+        app.join().unwrap();
+        assert!(
+            bind(&private).is_ok(),
+            "replaces a socket left behind on exit"
+        );
+    }
+}

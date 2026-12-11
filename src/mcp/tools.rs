@@ -1,0 +1,137 @@
+//! Contrato de entradas de las herramientas MCP y sus esquemas JSON.
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::sync::LazyLock;
+
+pub(super) static DEFINITIONS: LazyLock<[Value; 5]> = LazyLock::new(definitions);
+
+pub(crate) const MIN_POSITION: i32 = -32768;
+pub(crate) const MIN_SIZE: i32 = 1;
+pub(crate) const MAX_LAYOUT: i32 = 32768;
+pub(crate) const MAX_TEXT_CHARS: usize = 1000;
+pub(crate) const MAX_RGB: u32 = 0xffffff;
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "name",
+    content = "arguments",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub(crate) enum Command {
+    GetState {},
+    ListCameras {},
+    SetScene {
+        scene_id: String,
+    },
+    AddSource {
+        scene_id: String,
+        name: String,
+        content: Content,
+        layout: Option<LayoutPatch>,
+    },
+    UpdateSource {
+        scene_id: String,
+        source_id: String,
+        name: Option<String>,
+        content: Option<Content>,
+        layout: Option<LayoutPatch>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Content {
+    Camera {
+        #[serde(default)]
+        device_id: String,
+    },
+    Image {
+        path: String,
+    },
+    Text {
+        text: String,
+    },
+    Color {
+        rgb: u32,
+    },
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CanvasName {
+    #[default]
+    Main,
+    Vertical,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LayoutPatch {
+    #[serde(default)]
+    pub(crate) canvas: CanvasName,
+    pub(crate) x: Option<f32>,
+    pub(crate) y: Option<f32>,
+    pub(crate) width: Option<f32>,
+    pub(crate) height: Option<f32>,
+    pub(crate) visible: Option<bool>,
+}
+
+fn schema(properties: Value, required: &[&str]) -> Value {
+    json!({"type":"object", "properties":properties, "required":required, "additionalProperties":false})
+}
+
+fn definitions() -> [Value; 5] {
+    let layout = schema(
+        json!({
+            "canvas":{"type":"string","enum":["main","vertical"],"default":"main"},
+            "x":{"type":"number","minimum":MIN_POSITION,"maximum":MAX_LAYOUT},
+            "y":{"type":"number","minimum":MIN_POSITION,"maximum":MAX_LAYOUT},
+            "width":{"type":"number","minimum":MIN_SIZE,"maximum":MAX_LAYOUT},
+            "height":{"type":"number","minimum":MIN_SIZE,"maximum":MAX_LAYOUT},
+            "visible":{"type":"boolean"}
+        }),
+        &[],
+    );
+    let content = json!({"type":"object", "oneOf":[
+        schema(json!({"kind":{"enum":["camera"]},"device_id":{"type":"string","description":"ID from list_cameras. Empty or omitted selects the system default."}}), &["kind"]),
+        schema(json!({"kind":{"enum":["image"]},"path":{"type":"string","description":"Absolute path to a local image."}}), &["kind","path"]),
+        schema(json!({"kind":{"enum":["text"]},"text":{"type":"string","maxLength":MAX_TEXT_CHARS}}), &["kind","text"]),
+        schema(json!({"kind":{"enum":["color"]},"rgb":{"type":"integer","minimum":0,"maximum":MAX_RGB}}), &["kind","rgb"])
+    ]});
+    let tool = |name, description, input_schema| json!({"name":name,"description":description,"inputSchema":input_schema});
+    [
+        tool(
+            "get_state",
+            "List scenes, the active scene, sources and their layouts in canvas pixels.",
+            schema(json!({}), &[]),
+        ),
+        tool(
+            "list_cameras",
+            "List local camera device IDs, including the system default.",
+            schema(json!({}), &[]),
+        ),
+        tool(
+            "set_scene",
+            "Switch the active scene in Midulive. This changes the live output when streaming.",
+            schema(json!({"scene_id":{"type":"string"}}), &["scene_id"]),
+        ),
+        tool(
+            "add_source",
+            "Add a camera, image, text or solid color to a scene. Layout uses canvas pixels from the top left. The source starts visible unless specified.",
+            schema(
+                json!({"scene_id":{"type":"string"},"name":{"type":"string","minLength":1},"content":content,"layout":layout}),
+                &["scene_id", "name", "content"],
+            ),
+        ),
+        tool(
+            "update_source",
+            "Rename, change content of the same kind, move, resize, hide or show a source. Layout changes apply to the specified canvas (main by default). Omitted fields keep their values.",
+            schema(
+                json!({"scene_id":{"type":"string"},"source_id":{"type":"string"},"name":{"type":"string","minLength":1},"content":content,"layout":layout}),
+                &["scene_id", "source_id"],
+            ),
+        ),
+    ]
+}

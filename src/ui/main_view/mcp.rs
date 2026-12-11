@@ -2,10 +2,13 @@
 
 use super::MainView;
 use crate::config::{Canvas, Config, Source, SourceKind};
+use crate::mcp::tools::{
+    CanvasName, Command, Content, LayoutPatch, MAX_LAYOUT, MAX_RGB, MAX_TEXT_CHARS, MIN_POSITION,
+    MIN_SIZE,
+};
 use crate::{engine::devices, mcp};
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui_kit::{AppContext as _, Context};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -18,54 +21,20 @@ pub(super) fn start(cx: &mut Context<MainView>) {
         }
     };
     cx.spawn(async move |main, cx| {
-        while let Ok(mcp::Request {
-            name,
-            arguments,
-            reply,
-        }) = requests.recv().await
-        {
-            let result = match serde_json::from_value(json!({"name":name,"arguments":arguments})) {
-                Ok(Command::ListCameras {}) => Ok(cx.background_spawn(async { cameras() }).await),
-                Ok(command) => {
+        while let Ok(mcp::Request { command, reply }) = requests.recv().await {
+            let result = match command {
+                Command::ListCameras {} => Ok(cx.background_spawn(async { cameras() }).await),
+                command => {
                     let command = cx
                         .background_spawn(async move { validate_content(command) })
                         .await;
                     command.and_then(|command| main.update(cx, |m, cx| command.apply(m, cx))?)
                 }
-                Err(error) => Err(anyhow::anyhow!("Invalid tool arguments: {error}")),
             };
             let _ = reply.send(result.map_err(|error| format!("{error:#}")));
         }
     })
     .detach();
-}
-
-#[derive(Deserialize)]
-#[serde(
-    tag = "name",
-    content = "arguments",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
-enum Command {
-    GetState {},
-    ListCameras {},
-    SetScene {
-        scene_id: String,
-    },
-    AddSource {
-        scene_id: String,
-        name: String,
-        content: Content,
-        layout: Option<LayoutPatch>,
-    },
-    UpdateSource {
-        scene_id: String,
-        source_id: String,
-        name: Option<String>,
-        content: Option<Content>,
-        layout: Option<LayoutPatch>,
-    },
 }
 
 impl Command {
@@ -146,24 +115,6 @@ fn source_name(name: &str) -> Result<&str> {
     Ok(name)
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum Content {
-    Camera {
-        #[serde(default)]
-        device_id: String,
-    },
-    Image {
-        path: String,
-    },
-    Text {
-        text: String,
-    },
-    Color {
-        rgb: u32,
-    },
-}
-
 fn validate_content(command: Command) -> Result<Command> {
     let content = match &command {
         Command::AddSource { content, .. } => Some(content),
@@ -187,10 +138,13 @@ fn validate_content(command: Command) -> Result<Command> {
             );
         }
         Some(Content::Text { text }) => {
-            ensure!(text.chars().count() <= 1000, "Text exceeds 1000 characters")
+            ensure!(
+                text.chars().count() <= MAX_TEXT_CHARS,
+                "Text exceeds {MAX_TEXT_CHARS} characters"
+            )
         }
         Some(Content::Color { rgb }) => {
-            ensure!(*rgb <= 0xffffff, "RGB must be between 0 and 16777215")
+            ensure!(*rgb <= MAX_RGB, "RGB must be between 0 and {MAX_RGB}")
         }
         _ => {}
     }
@@ -225,26 +179,6 @@ impl Content {
     }
 }
 
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum CanvasName {
-    #[default]
-    Main,
-    Vertical,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LayoutPatch {
-    #[serde(default)]
-    canvas: CanvasName,
-    x: Option<f32>,
-    y: Option<f32>,
-    width: Option<f32>,
-    height: Option<f32>,
-    visible: Option<bool>,
-}
-
 impl LayoutPatch {
     fn apply(self, source: &mut Source, vertical: bool) -> Result<()> {
         let canvas = match self.canvas {
@@ -255,15 +189,15 @@ impl LayoutPatch {
         let mut layout = source.layout(canvas);
         let before = layout;
         for (value, field, label, min) in [
-            (self.x, &mut layout.x, "x", -32768.),
-            (self.y, &mut layout.y, "y", -32768.),
-            (self.width, &mut layout.w, "width", 1.),
-            (self.height, &mut layout.h, "height", 1.),
+            (self.x, &mut layout.x, "x", MIN_POSITION),
+            (self.y, &mut layout.y, "y", MIN_POSITION),
+            (self.width, &mut layout.w, "width", MIN_SIZE),
+            (self.height, &mut layout.h, "height", MIN_SIZE),
         ] {
             if let Some(value) = value {
                 ensure!(
-                    (min..=32768.).contains(&value),
-                    "{label} must be between {min} and 32768"
+                    (min as f32..=MAX_LAYOUT as f32).contains(&value),
+                    "{label} must be between {min} and {MAX_LAYOUT}"
                 );
                 ensure!(!source.locked || *field == value, "Source is locked");
                 *field = value;
