@@ -152,6 +152,8 @@ impl AudioDeviceProbe {
     }
 }
 
+mod mcp;
+
 /// Estado de la aplicación y toda la lógica de edición. No es una vista.
 pub struct MainView {
     pub config: Config,
@@ -1126,11 +1128,19 @@ impl MainView {
 
     pub fn add_source(&mut self, name: String, kind: SourceKind, cx: &mut Context<Self>) -> u64 {
         let source = self.config.new_source(name, kind);
+        self.insert_source(self.config.active_scene().id, source, cx).expect("active scene exists")
+    }
+
+    fn insert_source(&mut self, scene_id: u64, source: Source, cx: &mut Context<Self>) -> Option<u64> {
+        let is_active = self.config.active_scene().id == scene_id;
+        let scene = self.config.scenes.iter_mut().find(|scene| scene.id == scene_id)?;
         let id = source.id;
-        self.config.active_scene_mut().sources.push(source);
-        self.selected = Some(id);
+        scene.sources.push(source);
+        if is_active {
+            self.selected = Some(id);
+        }
         self.scene_changed(cx);
-        id
+        Some(id)
     }
 
     fn delete_selected(&mut self, cx: &mut Context<Self>) {
@@ -1626,6 +1636,9 @@ impl Shell {
     pub fn new(config: Config, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (engine, preview_rx) = Engine::new(&config);
         let main = cx.new(|cx| MainView::new(config, engine.clone(), cx));
+        if std::env::args_os().any(|arg| arg == "--enable-mcp") {
+            main.update(cx, |_, cx| mcp::start(cx));
+        }
         let top = cx.new(|cx| TopBar::new(main.clone(), cx));
         let meters = cx.new(|cx| Meters::new(engine.clone(), cx));
         let meter_slots = MeterSlots::default();

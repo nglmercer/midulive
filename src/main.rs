@@ -10,6 +10,7 @@ mod i18n;
 mod config;
 mod engine;
 mod logging;
+mod mcp;
 mod obs_import;
 mod selftest;
 mod tiktok;
@@ -20,6 +21,14 @@ mod youtube;
 mod ui;
 
 fn main() {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--mcp") {
+        if let Err(error) = mcp::run_stdio() {
+            eprintln!("Midulive MCP: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     // WebKit (fuentes de navegador) usa en este proceso su propio asignador, cuyo
     // hilo de limpieza suspende periódicamente todos los hilos (también los de
     // audio y composición) y gasta ~1,5 puntos de CPU con una página abierta. Con

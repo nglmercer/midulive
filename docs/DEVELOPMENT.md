@@ -16,6 +16,29 @@ forge test                   # tests, including UI tests in a headless window (r
 
 `bundle.sh` signs with the **Developer ID Application** certificate in your keychain, or else the first code-signing identity (or `MIDULIVE_SIGN_IDENTITY`), so macOS keeps camera, mic and screen permissions between builds. If Midulive is open, the new build is installed as soon as you quit it.
 
+## Experimental local MCP
+
+When you are ready to switch builds, close the current Midulive instance and open the experimental build with `--enable-mcp`. From the repository directory on Linux or macOS:
+
+```sh
+cargo build --locked
+"$PWD/target/debug/midulive" --enable-mcp
+```
+
+In another terminal in the same directory, register the same binary as a [stdio server in Codex](https://learn.chatgpt.com/docs/extend/mcp?surface=cli) and start a new Codex session:
+
+```sh
+codex mcp add midulive -- "$PWD/target/debug/midulive" --mcp
+```
+
+Both processes use the same Midulive profile through a private Unix socket. If you use `MIDULIVE_CONFIG_DIR`, pass the same absolute path to the app and to `codex mcp add` with `--env MIDULIVE_CONFIG_DIR=/path/to/profile` before the final `--`.
+
+- `get_state` lists scene and source IDs, the active scene, and each source's visibility and position.
+- `set_scene` switches scenes. `list_cameras` gives the device IDs you can set on a camera source with `update_source`.
+- `add_source` creates camera, image, text or solid-color sources. `update_source` can rename, move, resize, hide or show any existing source, and edit the content of those four types.
+
+Layout coordinates are pixels from the top left. The default canvas is `main`. Pass `"layout": {"canvas": "vertical", "visible": false}` to hide a source on the vertical canvas. Changes go through the open app, are saved with its normal profile, and can affect the live output immediately. For example, ask Codex to show the list of scenes, then hide a named source on the main canvas.
+
 
 ### VA-API en Linux
 
