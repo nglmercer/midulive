@@ -36,6 +36,8 @@ Both processes use the same Midulive profile through a private Unix socket. If y
 - `get_state` lists scene and source IDs, the active scene, and each source's visibility and position.
 - `set_scene` switches scenes. `list_cameras` gives the device IDs you can set on a camera source with `update_source`.
 - `add_source` creates camera, image, text or solid-color sources. `update_source` can rename, move, resize, hide or show any existing source, and edit the content of those four types.
+- `update_sources` takes a scene ID and an `updates` array. Use one batch to hide one camera and show another in the same scene. Each entry accepts the same source fields as `update_source`. Repeat a source ID for changes to both canvases. If any entry fails, the scene keeps its previous state.
+- `reorder_sources` takes a scene ID and every source ID in that scene, ordered from back to front. The last source paints on top. Order applies to both canvases and matches the array returned by `get_state`.
 
 Layout coordinates are pixels from the top left. The default canvas is `main`. Pass `"layout": {"canvas": "vertical", "visible": false}` to hide a source on the vertical canvas. Changes go through the open app, are saved with its normal profile, and can affect the live output immediately. For example, ask Codex to show the list of scenes, then hide a named source on the main canvas.
 

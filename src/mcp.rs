@@ -123,7 +123,10 @@ mod tests {
             local_only,
         )
         .unwrap();
-        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 5);
+        let tools = response["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 7);
+        assert!(tools.iter().any(|tool| tool["name"] == "update_sources"));
+        assert!(tools.iter().any(|tool| tool["name"] == "reorder_sources"));
         let response = handle(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_state"}}"#,
             |_, _| Err("Midulive unavailable".into()),

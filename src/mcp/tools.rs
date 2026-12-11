@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 
-pub(super) static DEFINITIONS: LazyLock<[Value; 5]> = LazyLock::new(definitions);
+pub(super) static DEFINITIONS: LazyLock<[Value; 7]> = LazyLock::new(definitions);
 
 pub(crate) const MIN_POSITION: i32 = -32768;
 pub(crate) const MIN_SIZE: i32 = 1;
@@ -38,6 +38,23 @@ pub(crate) enum Command {
         content: Option<Content>,
         layout: Option<LayoutPatch>,
     },
+    UpdateSources {
+        scene_id: String,
+        updates: Vec<SourceUpdate>,
+    },
+    ReorderSources {
+        scene_id: String,
+        source_ids: Vec<String>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SourceUpdate {
+    pub(crate) source_id: String,
+    pub(crate) name: Option<String>,
+    pub(crate) content: Option<Content>,
+    pub(crate) layout: Option<LayoutPatch>,
 }
 
 #[derive(Deserialize)]
@@ -82,7 +99,7 @@ fn schema(properties: Value, required: &[&str]) -> Value {
     json!({"type":"object", "properties":properties, "required":required, "additionalProperties":false})
 }
 
-fn definitions() -> [Value; 5] {
+fn definitions() -> [Value; 7] {
     let layout = schema(
         json!({
             "canvas":{"type":"string","enum":["main","vertical"],"default":"main"},
@@ -100,11 +117,20 @@ fn definitions() -> [Value; 5] {
         schema(json!({"kind":{"enum":["text"]},"text":{"type":"string","maxLength":MAX_TEXT_CHARS}}), &["kind","text"]),
         schema(json!({"kind":{"enum":["color"]},"rgb":{"type":"integer","minimum":0,"maximum":MAX_RGB}}), &["kind","rgb"])
     ]});
+    let source_update = json!({
+        "source_id":{"type":"string"},
+        "name":{"type":"string","minLength":1},
+        "content":content,
+        "layout":layout
+    });
+    let mut single_update = source_update.clone();
+    single_update["scene_id"] = json!({"type":"string"});
+    let batch_item = schema(source_update, &["source_id"]);
     let tool = |name, description, input_schema| json!({"name":name,"description":description,"inputSchema":input_schema});
     [
         tool(
             "get_state",
-            "List scenes, the active scene, sources and their layouts in canvas pixels.",
+            "List scenes, the active scene, sources in back-to-front layer order, and their layouts in canvas pixels.",
             schema(json!({}), &[]),
         ),
         tool(
@@ -128,9 +154,22 @@ fn definitions() -> [Value; 5] {
         tool(
             "update_source",
             "Rename, change content of the same kind, move, resize, hide or show a source. Layout changes apply to the specified canvas (main by default). Omitted fields keep their values.",
+            schema(single_update, &["scene_id", "source_id"]),
+        ),
+        tool(
+            "update_sources",
+            "Apply source updates in one scene atomically. Use this to hide one camera and show another in a single change. Updates run in the given order. Repeat a source ID to update more than one canvas.",
             schema(
-                json!({"scene_id":{"type":"string"},"source_id":{"type":"string"},"name":{"type":"string","minLength":1},"content":content,"layout":layout}),
-                &["scene_id", "source_id"],
+                json!({"scene_id":{"type":"string"},"updates":{"type":"array","minItems":1,"items":batch_item}}),
+                &["scene_id", "updates"],
+            ),
+        ),
+        tool(
+            "reorder_sources",
+            "Set the layer order for a scene on both canvases. Provide every source ID once, from back to front. The last source is painted on top.",
+            schema(
+                json!({"scene_id":{"type":"string"},"source_ids":{"type":"array","uniqueItems":true,"items":{"type":"string"}}}),
+                &["scene_id", "source_ids"],
             ),
         ),
     ]

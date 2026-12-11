@@ -1,15 +1,16 @@
 //! Aplica los comandos del MCP sobre el mismo estado que usa la interfaz.
 
 use super::MainView;
-use crate::config::{Canvas, Config, Source, SourceKind};
+use crate::config::{Canvas, Config, Scene, Source, SourceKind};
 use crate::mcp::tools::{
     CanvasName, Command, Content, LayoutPatch, MAX_LAYOUT, MAX_RGB, MAX_TEXT_CHARS, MIN_POSITION,
-    MIN_SIZE,
+    MIN_SIZE, SourceUpdate,
 };
 use crate::{engine::devices, mcp};
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui_kit::{AppContext as _, Context};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::Path;
 
 pub(super) fn start(cx: &mut Context<MainView>) {
@@ -75,38 +76,118 @@ impl Command {
                 content,
                 layout,
             } => {
-                let scene_id = scene_id.parse::<u64>().context("Invalid scene ID")?;
-                let id = source_id.parse::<u64>().context("Invalid source ID")?;
                 let vertical = config.vertical.enabled;
-                let scene = config
-                    .scenes
-                    .iter_mut()
-                    .find(|scene| scene.id == scene_id)
-                    .with_context(|| format!("Scene not found: {scene_id}"))?;
-                let source = scene
-                    .sources
-                    .iter_mut()
-                    .find(|source| source.id == id)
-                    .with_context(|| format!("Source not found in this scene: {source_id}"))?;
-                let mut updated = source.clone();
-                if let Some(name) = name {
-                    updated.name = source_name(&name)?.to_owned();
+                let scene = find_scene(config, &scene_id)?;
+                let update = SourceUpdate {
+                    source_id,
+                    name,
+                    content,
+                    layout,
+                };
+                let (source, changed) = update.apply(scene, vertical)?;
+                let result = source_info(source, vertical);
+                if changed {
+                    main.scene_changed(cx);
                 }
-                if let Some(content) = content {
-                    content.update(&mut updated.kind)?;
+                Ok(result)
+            }
+            Self::UpdateSources { scene_id, updates } => {
+                let vertical = config.vertical.enabled;
+                let scene = find_scene(config, &scene_id)?;
+                let mut staged = scene.clone();
+                for (index, update) in updates.into_iter().enumerate() {
+                    update
+                        .apply(&mut staged, vertical)
+                        .with_context(|| format!("Source update {} failed", index + 1))?;
                 }
-                if let Some(layout) = layout {
-                    layout.apply(&mut updated, vertical)?;
+                let result = scene_info(&staged, vertical);
+                if scene.sources != staged.sources {
+                    scene.sources = staged.sources;
+                    main.scene_changed(cx);
                 }
-                let result = source_info(&updated, vertical);
-                if *source != updated {
-                    *source = updated;
+                Ok(result)
+            }
+            Self::ReorderSources {
+                scene_id,
+                source_ids,
+            } => {
+                let vertical = config.vertical.enabled;
+                let scene = find_scene(config, &scene_id)?;
+                let changed = reorder_sources(scene, &source_ids)?;
+                let result = scene_info(scene, vertical);
+                if changed {
                     main.scene_changed(cx);
                 }
                 Ok(result)
             }
         }
     }
+}
+
+fn find_scene<'a>(config: &'a mut Config, scene_id: &str) -> Result<&'a mut Scene> {
+    let id = scene_id.parse::<u64>().context("Invalid scene ID")?;
+    config
+        .scenes
+        .iter_mut()
+        .find(|scene| scene.id == id)
+        .with_context(|| format!("Scene not found: {scene_id}"))
+}
+
+impl SourceUpdate {
+    fn apply(self, scene: &mut Scene, vertical: bool) -> Result<(&Source, bool)> {
+        let id = self.source_id.parse::<u64>().context("Invalid source ID")?;
+        let source = scene
+            .sources
+            .iter_mut()
+            .find(|source| source.id == id)
+            .with_context(|| format!("Source not found in this scene: {}", self.source_id))?;
+        let mut updated = source.clone();
+        if let Some(name) = self.name {
+            updated.name = source_name(&name)?.to_owned();
+        }
+        if let Some(content) = self.content {
+            content.update(&mut updated.kind)?;
+        }
+        if let Some(layout) = self.layout {
+            layout.apply(&mut updated, vertical)?;
+        }
+        let changed = *source != updated;
+        if changed {
+            *source = updated;
+        }
+        Ok((source, changed))
+    }
+}
+
+fn reorder_sources(scene: &mut Scene, source_ids: &[String]) -> Result<bool> {
+    let mut positions = HashMap::with_capacity(source_ids.len());
+    for (index, source_id) in source_ids.iter().enumerate() {
+        let id = source_id
+            .parse::<u64>()
+            .with_context(|| format!("Invalid source ID: {source_id}"))?;
+        ensure!(
+            positions.insert(id, index).is_none(),
+            "Duplicate source ID: {source_id}"
+        );
+    }
+    ensure!(
+        positions.len() == scene.sources.len()
+            && scene
+                .sources
+                .iter()
+                .all(|source| positions.contains_key(&source.id)),
+        "Provide every source ID in scene {} exactly once. Use get_state for the current list.",
+        scene.id
+    );
+    let changed = scene
+        .sources
+        .iter()
+        .enumerate()
+        .any(|(index, source)| positions[&source.id] != index);
+    if changed {
+        scene.sources.sort_by_key(|source| positions[&source.id]);
+    }
+    Ok(changed)
 }
 
 fn source_name(name: &str) -> Result<&str> {
@@ -116,35 +197,21 @@ fn source_name(name: &str) -> Result<&str> {
 }
 
 fn validate_content(command: Command) -> Result<Command> {
-    let content = match &command {
-        Command::AddSource { content, .. } => Some(content),
-        Command::UpdateSource { content, .. } => content.as_ref(),
-        _ => None,
-    };
-    match content {
-        Some(Content::Camera { device_id }) if !device_id.is_empty() => {
-            ensure!(
-                devices::list_cameras()
-                    .iter()
-                    .any(|camera| camera.id == *device_id),
-                "Camera not found: {device_id}. Use list_cameras for connected devices."
-            );
-        }
-        Some(Content::Image { path }) => {
-            let path = Path::new(path);
-            ensure!(
-                path.is_absolute() && path.is_file(),
-                "Expected an absolute path to a local image file"
-            );
-        }
-        Some(Content::Text { text }) => {
-            ensure!(
-                text.chars().count() <= MAX_TEXT_CHARS,
-                "Text exceeds {MAX_TEXT_CHARS} characters"
-            )
-        }
-        Some(Content::Color { rgb }) => {
-            ensure!(*rgb <= MAX_RGB, "RGB must be between 0 and {MAX_RGB}")
+    match &command {
+        Command::AddSource { content, .. }
+        | Command::UpdateSource {
+            content: Some(content),
+            ..
+        } => content.validate()?,
+        Command::UpdateSources { updates, .. } => {
+            ensure!(!updates.is_empty(), "Provide at least one source update");
+            for (index, update) in updates.iter().enumerate() {
+                if let Some(content) = &update.content {
+                    content
+                        .validate()
+                        .with_context(|| format!("Source update {} failed", index + 1))?;
+                }
+            }
         }
         _ => {}
     }
@@ -152,6 +219,33 @@ fn validate_content(command: Command) -> Result<Command> {
 }
 
 impl Content {
+    fn validate(&self) -> Result<()> {
+        match self {
+            Self::Camera { device_id } if !device_id.is_empty() => {
+                ensure!(
+                    devices::list_cameras()
+                        .iter()
+                        .any(|camera| camera.id == *device_id),
+                    "Camera not found: {device_id}. Use list_cameras for connected devices."
+                );
+            }
+            Self::Image { path } => {
+                let path = Path::new(path);
+                ensure!(
+                    path.is_absolute() && path.is_file(),
+                    "Expected an absolute path to a local image file"
+                );
+            }
+            Self::Text { text } => ensure!(
+                text.chars().count() <= MAX_TEXT_CHARS,
+                "Text exceeds {MAX_TEXT_CHARS} characters"
+            ),
+            Self::Color { rgb } => ensure!(*rgb <= MAX_RGB, "RGB must be between 0 and {MAX_RGB}"),
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn into_kind(self) -> SourceKind {
         match self {
             Self::Camera { device_id } => SourceKind::Camera { device_id },
@@ -223,16 +317,18 @@ fn state(config: &Config) -> Value {
     let scenes: Vec<_> = config
         .scenes
         .iter()
-        .map(|scene| {
-            let sources: Vec<_> = scene
-                .sources
-                .iter()
-                .map(|source| source_info(source, config.vertical.enabled))
-                .collect();
-            json!({"id":scene.id.to_string(),"name":scene.name,"sources":sources})
-        })
+        .map(|scene| scene_info(scene, config.vertical.enabled))
         .collect();
     json!({"active_scene_id":config.active_scene().id.to_string(),"canvases":canvases,"scenes":scenes})
+}
+
+fn scene_info(scene: &Scene, vertical: bool) -> Value {
+    let sources: Vec<_> = scene
+        .sources
+        .iter()
+        .map(|source| source_info(source, vertical))
+        .collect();
+    json!({"id":scene.id.to_string(),"name":scene.name,"sources":sources})
 }
 
 fn source_info(source: &Source, vertical: bool) -> Value {
@@ -271,8 +367,18 @@ fn cameras() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Scene;
     use gpui_kit::TestAppContext;
+
+    fn request(
+        main: &mut MainView,
+        cx: &mut Context<MainView>,
+        name: &str,
+        arguments: Value,
+    ) -> Result<Value> {
+        let message = json!({"name":name,"arguments":arguments});
+        let command = serde_json::from_str(&message.to_string())?;
+        validate_content(command)?.apply(main, cx)
+    }
 
     #[gpui_kit::test]
     fn commands_edit_the_requested_scene_and_canvas(cx: &mut TestAppContext) {
@@ -294,10 +400,7 @@ mod tests {
             let camera_id = camera.id.to_string();
             main.insert_source(previous, camera, cx).unwrap();
 
-            let mut call = |name, arguments| {
-                let command = serde_json::from_value(json!({"name": name, "arguments": arguments}))?;
-                validate_content(command)?.apply(main, cx)
-            };
+            let mut call = |name, arguments| request(main, cx, name, arguments);
             let added = call("add_source", json!({
                 "scene_id":scene_id,"name":"Overlay","content":{"kind":"text","text":"En directo"},
                 "layout":{"x":20,"y":30,"width":450,"height":70}
@@ -333,6 +436,102 @@ mod tests {
             let source = &main.config.active_scene().sources[0];
             assert!(source.layout(Canvas::Vertical).visible);
             assert!(source.layout(Canvas::Main).visible);
+            main.engine.shutdown();
+        });
+    }
+
+    #[gpui_kit::test]
+    fn batch_source_updates_are_atomic_and_undo_together(cx: &mut TestAppContext) {
+        let (_, main) = crate::ui::ui_tests::open(cx);
+        main.update(cx, |main, cx| {
+            main.config.vertical.enabled = true;
+            main.vertical_changed(cx);
+            let scene_id = main.config.active_scene().id;
+            let first = main.add_source("First".into(), SourceKind::Color { rgb: 0x113355 }, cx);
+            let mut second = main
+                .config
+                .new_source("Second", SourceKind::Color { rgb: 0x557799 });
+            for canvas in Canvas::ALL {
+                let mut layout = second.layout(canvas);
+                layout.visible = false;
+                second.set_layout(canvas, layout);
+            }
+            let second = main.insert_source(scene_id, second, cx).unwrap();
+            let before = main.config.active_scene().clone();
+            let first_id = first.to_string();
+            let second_id = second.to_string();
+            let scene_id = scene_id.to_string();
+
+            let invalid = request(
+                main,
+                cx,
+                "update_sources",
+                json!({
+                    "scene_id":scene_id,"updates":[
+                        {"source_id":first_id,"layout":{"visible":false}},
+                        {"source_id":second_id,"layout":{"width":0}}
+                    ]
+                }),
+            )
+            .unwrap_err();
+            assert!(format!("{invalid:#}").contains("Source update 2 failed"));
+            assert_eq!(main.config.active_scene(), &before);
+
+            let batch = json!({"scene_id":scene_id,"updates":[
+                {"source_id":first_id,"layout":{"visible":false}},
+                {"source_id":first_id,"layout":{"canvas":"vertical","visible":false}},
+                {"source_id":second_id,"layout":{"visible":true}},
+                {"source_id":second_id,"layout":{"canvas":"vertical","visible":true}}
+            ]});
+            let changed = request(main, cx, "update_sources", batch.clone()).unwrap();
+            for canvas in ["main", "vertical"] {
+                assert_eq!(changed["sources"][0]["layouts"][canvas]["visible"], false);
+                assert_eq!(changed["sources"][1]["layouts"][canvas]["visible"], true);
+            }
+            assert_eq!(request(main, cx, "update_sources", batch).unwrap(), changed);
+            main.undo(cx);
+            assert_eq!(main.config.active_scene(), &before);
+            main.engine.shutdown();
+        });
+    }
+
+    #[gpui_kit::test]
+    fn layer_order_requires_a_complete_permutation(cx: &mut TestAppContext) {
+        let (_, main) = crate::ui::ui_tests::open(cx);
+        main.update(cx, |main, cx| {
+            let scene_id = main.config.active_scene().id.to_string();
+            let [a, b, c] = ["First", "Second", "Third"].map(|name| {
+                main.add_source(name.into(), SourceKind::Color { rgb: 0x113355 }, cx)
+                    .to_string()
+            });
+            let before = main.config.active_scene().clone();
+            for invalid in [json!([a, b]), json!([a, b, b]), json!([a, b, "0"])] {
+                assert!(
+                    request(
+                        main,
+                        cx,
+                        "reorder_sources",
+                        json!({"scene_id":scene_id,"source_ids":invalid})
+                    )
+                    .is_err()
+                );
+                assert_eq!(main.config.active_scene(), &before);
+            }
+
+            let order = json!({"scene_id":scene_id,"source_ids":[c,a,b]});
+            let result = request(main, cx, "reorder_sources", order.clone()).unwrap();
+            let ids: Vec<_> = result["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|source| source["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(ids, [c.as_str(), a.as_str(), b.as_str()]);
+            let state = request(main, cx, "get_state", json!({})).unwrap();
+            assert_eq!(state["scenes"][0], result);
+            assert_eq!(request(main, cx, "reorder_sources", order).unwrap(), result);
+            main.undo(cx);
+            assert_eq!(main.config.active_scene(), &before);
             main.engine.shutdown();
         });
     }
