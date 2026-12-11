@@ -7,7 +7,7 @@ publish = false
 
 [features]
 default = ["noise-filter"]
-noise-filter = ["dep:nnnoiseless", "dep:ort", "dep:rustfft", "rustix/process"]
+noise-filter = ["dep:nnnoiseless"]
 
 [dependencies]
 anyhow = "1.0.104"
@@ -21,11 +21,9 @@ getrandom = "0.3"
 gpui-kit = "0.10.0"
 log = "0.4.35"
 nnnoiseless = { git = "https://github.com/nglmercer/nnnoiseless", rev = "2a1ea16e1429d71b553f0b084cd6e14694d197d1", default-features = false, optional = true }
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["api-24", "load-dynamic"], optional = true }
 parking_lot = "0.13.0"
 platform = { package = "midulive-platform", path = "crates/platform" }
 rustix = { version = "1", features = ["event", "fs"] }
-rustfft = { version = "6.4", optional = true }
 rustls = "0.23"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

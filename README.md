@@ -75,16 +75,9 @@ Signing in to Twitch or YouTube needs your own app credentials in `.env.local`: 
 
 ### Microphone noise reduction
 
-Run `forge run` and turn on **Noise reduction** in **Settings → Audio**. Midulive saves the microphone-only switch in your profile. The filter uses the Rust implementation of [RNNoise](https://github.com/nglmercer/nnnoiseless) when the optional Inworld model is absent.
+Run `forge run` and turn on **Noise reduction** in **Settings → Audio**. Midulive uses [nnnoiseless](https://github.com/nglmercer/nnnoiseless) to run RNNoise on the microphone and saves the switch in your profile.
 
-Midulive discovers the [Inworld streaming model](https://huggingface.co/moonbox-dev/voice-isolator-realtime-ONNX/tree/8035e2f264016717b8d10538780fd1e966749d90/fp16) as `model.onnx` in its local data directory.
-
-| Platform | Default model directory | [ONNX Runtime](https://github.com/microsoft/onnxruntime/releases) library |
-| --- | --- | --- |
-| Linux | `~/.local/share/midulive/models/voice-isolator/` | `libonnxruntime.so` |
-| macOS | `~/Library/Application Support/Midulive/models/voice-isolator/` | `libonnxruntime.dylib` |
-
-Place the library (ONNX Runtime API 24 or later) next to the model. Midulive loads it in a separate CPU process and uses RNNoise while loading, if the model misses its real-time deadline, or if loading fails. Audio settings show the active filter. When active, Inworld adds about 256 ms of microphone latency.
+Run `forge run -- --selftest --noise-filter` to measure noise reduction through the mix used for recording and streaming. The test feeds synthetic noise into the microphone and system audio inputs separately.
 
 ## Thanks
 

@@ -2,7 +2,7 @@
 
 use super::flv::{self, MediaPacket};
 #[cfg(feature = "noise-filter")]
-use super::noise_filter::{MicNoiseFilter, Status as NoiseFilterStatus};
+use super::noise_filter::MicNoiseFilter;
 use super::seams::AudioEncoderHandle;
 use super::voice::{ClipDetector, LIMITER_LOOKAHEAD, Limiter, VoiceChain};
 use anyhow::{Result, bail};
@@ -721,7 +721,7 @@ pub struct Mixer {
     pub mic: Arc<AudioInput>,
     pub system: Arc<AudioInput>,
     #[cfg(feature = "noise-filter")]
-    noise_filter: Mutex<MicNoiseFilter>,
+    noise_filter: Mutex<Option<MicNoiseFilter>>,
     /// Entradas que van y vienen (audio de las fuentes de vídeo). Se sueltan
     /// solas cuando su dueño desaparece.
     media: Mutex<Vec<Weak<AudioInput>>>,
@@ -832,11 +832,11 @@ impl Mixer {
 
     #[cfg(feature = "noise-filter")]
     fn mix_mic(&self, mix: &mut [f32], block_time: Instant, discontinuity: bool) {
-        let mut filter = self.noise_filter.lock();
-        if filter.status() == NoiseFilterStatus::Off {
+        let mut noise_filter = self.noise_filter.lock();
+        let Some(filter) = noise_filter.as_mut() else {
             self.mic.mix_into(mix, block_time);
             return;
-        }
+        };
         let generation = self.mic.noise_filter_generation.load(Ordering::Acquire);
         let gain = self.mic.gain();
         self.mic.mix_with_gain(mix, block_time, if gain == 0.0 { 0.0 } else { 1.0 }, false);
@@ -857,12 +857,12 @@ impl Mixer {
 
     #[cfg(feature = "noise-filter")]
     pub fn set_mic_noise_filter(&self, enabled: bool) {
-        self.noise_filter.lock().enable(enabled);
-    }
-
-    #[cfg(feature = "noise-filter")]
-    pub fn mic_noise_filter_status(&self) -> NoiseFilterStatus {
-        self.noise_filter.lock().status()
+        let mut filter = self.noise_filter.lock();
+        if enabled {
+            filter.get_or_insert_with(MicNoiseFilter::new);
+        } else {
+            *filter = None;
+        }
     }
 
     /// Añade una entrada a la mezcla mientras siga viva.
@@ -924,9 +924,53 @@ impl Mixer {
     }
 }
 
+/// Mide la ruta que usan la grabación y el directo, con ruido sintético a 48 kHz.
+#[cfg(feature = "noise-filter")]
+pub(crate) fn measure_noise_filter() -> (f64, f64, f64) {
+    const SETTLE_BLOCKS: usize = 20;
+    const MEASURE_BLOCKS: usize = 80;
+    let mut seed = 7u32;
+    let signal: Vec<f32> = (0..(SETTLE_BLOCKS + MEASURE_BLOCKS + 1) * BLOCK_FRAMES)
+        .map(|i| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let hiss = seed as i32 as f32 / i32::MAX as f32 * 0.035;
+            let hum = (std::f32::consts::TAU * 180.0 * i as f32 / SAMPLE_RATE as f32).sin() * 0.015;
+            hiss + hum
+        })
+        .collect();
+    let level = |filter: bool, mic: bool| {
+        let mixer = Mixer::new(AudioInput::default());
+        mixer.mic.set_voice_processing(true);
+        mixer.set_mic_noise_filter(filter);
+        let input = if mic { &mixer.mic } else { &mixer.system };
+        let mut signal = signal.chunks_exact(BLOCK_FRAMES);
+        input.push_interleaved(signal.next().unwrap(), 1, None);
+        let mut mix = [0.0; BLOCK_FRAMES * CHANNELS];
+        let mut power = 0.0;
+        let block_time = Instant::now();
+        for (index, block) in signal.enumerate() {
+            input.push_interleaved(block, 1, None);
+            mixer.process(&mut mix, block_time, false);
+            if index >= SETTLE_BLOCKS {
+                power += mix.iter().map(|&sample| f64::from(sample).powi(2)).sum::<f64>();
+            }
+        }
+        10.0 * (power / (MEASURE_BLOCKS * BLOCK_FRAMES * CHANNELS) as f64).max(1e-20).log10()
+    };
+    (level(false, true), level(true, true), level(true, false) - level(false, false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "noise-filter")]
+    #[test]
+    fn rnnoise_reduces_mic_noise_in_the_final_mix_and_leaves_system_audio_alone() {
+        let (mic_dry, mic_wet, system_change) = measure_noise_filter();
+        assert!(mic_dry - mic_wet >= 6.0, "mic: {mic_dry:.1} dBFS → {mic_wet:.1} dBFS");
+        assert_eq!(system_change, 0.0, "system: {system_change:.1} dB");
+    }
 
     fn encode_noise(bitrate_kbps: u32) -> (usize, usize) {
         let mut enc = aac_encoder(SAMPLE_RATE, bitrate_kbps).expect("encoder");

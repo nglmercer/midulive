@@ -117,7 +117,7 @@ fn section_lead(ix: usize) -> &'static str {
         0 => tr("Adónde va el directo y con qué clave.", "Where your stream goes, and with which key."),
         1 => tr("Cómo se codifican el vídeo y el audio de la emisión.", "How the stream's video and audio are encoded."),
         2 => tr("Resolución, fotogramas y lienzo vertical.", "Resolution, frame rate and the vertical canvas."),
-        3 => tr("Micrófono y sonido del Mac.", "Microphone and Mac sound."),
+        3 => tr("Micrófono y audio del sistema.", "Microphone and system audio."),
         4 => tr("Dónde y con qué calidad se guardan las grabaciones.", "Where recordings go, and at what quality."),
         _ => tr("Idioma, notificaciones y botones del ratón.", "Language, notifications and mouse buttons."),
     }
@@ -1413,27 +1413,12 @@ impl SettingsView {
         let cx: &App = cx;
         #[cfg(feature = "noise-filter")]
         let noise_filter = {
-            use crate::engine::noise_filter::Status;
-            let description = match m.engine.mixer().mic_noise_filter_status() {
-                Status::Off => tr("Reduce el ruido de fondo del micrófono.", "Reduces microphone background noise."),
-                Status::Rnnoise => tr("RNNoise activo.", "RNNoise active."),
-                Status::Starting => tr(
-                    "RNNoise activo mientras se inicia Voice Isolator.",
-                    "RNNoise active while Voice Isolator starts.",
-                ),
-                Status::Inworld => tr("Inworld Voice Isolator activo.", "Inworld Voice Isolator active."),
-                Status::TooSlow => tr(
-                    "RNNoise activo. Voice Isolator no alcanza tiempo real.",
-                    "RNNoise active. Voice Isolator missed the real-time deadline.",
-                ),
-                Status::Unavailable => tr(
-                    "RNNoise activo. Voice Isolator no está disponible.",
-                    "RNNoise active. Voice Isolator is unavailable.",
-                ),
-            };
             row(
                 tr("Reducción de ruido", "Noise reduction"),
-                Some(description),
+                Some(tr(
+                    "Reduce el ruido de fondo del micrófono con RNNoise.",
+                    "Reduces microphone background noise with RNNoise.",
+                )),
                 Switch::new("mic-noise-filter").checked(audio.mic_noise_filter).disabled(!audio.mic_enabled).on_change(
                     on(main, |m, on: &bool, _, cx| {
                         m.config.audio.mic_noise_filter = *on;

@@ -20,10 +20,6 @@ mod youtube;
 mod ui;
 
 fn main() {
-    #[cfg(feature = "noise-filter")]
-    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--voice-isolator-worker") {
-        std::process::exit(engine::noise_filter::run_worker());
-    }
     // WebKit (fuentes de navegador) usa en este proceso su propio asignador, cuyo
     // hilo de limpieza suspende periódicamente todos los hilos (también los de
     // audio y composición) y gasta ~1,5 puntos de CPU con una página abierta. Con
