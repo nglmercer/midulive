@@ -14,6 +14,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
@@ -37,6 +38,8 @@ pub struct SettingsView {
     bitrate: Entity<InputState>,
     vertical_bitrate: Entity<InputState>,
     record_dir: Entity<InputState>,
+    /// Umbral de la puerta de ruido del micrófono (dBFS).
+    noise_gate_slider: Entity<SliderState>,
     /// Cliente OAuth de YouTube: Client ID y secreto.
     youtube_client: [Entity<InputState>; 2],
     /// Idioma de los textos de ejemplo de los campos (se puede cambiar con Ajustes abierto).
@@ -269,6 +272,18 @@ impl SettingsView {
                 }
             }
         }));
+        let noise_gate_slider = cx.new(|_| {
+            SliderState::new().min(-70.).max(-20.).step(1.0).default_value(config.audio.noise_gate_db)
+        });
+        subs.push(cx.subscribe(&noise_gate_slider, |this: &mut Self, _, ev: &SliderEvent, cx| {
+            let db = match ev {
+                SliderEvent::Change(v) | SliderEvent::Release(v) => v.start(),
+            };
+            this.main.update(cx, |m, cx| {
+                m.config.audio.noise_gate_db = db;
+                m.audio_changed(cx);
+            });
+        }));
         let saved = &config.youtube_client;
         let set_id: fn(&mut YouTubeClient, String) = |c, v| c.id = v;
         let set_secret: fn(&mut YouTubeClient, String) = |c, v| c.secret = v;
@@ -299,6 +314,7 @@ impl SettingsView {
             bitrate,
             vertical_bitrate,
             record_dir,
+            noise_gate_slider,
             youtube_client,
             english: crate::i18n::is_english(),
             _subs: subs,
@@ -1300,6 +1316,54 @@ impl SettingsView {
                         ),
                         cx,
                     ),
+                    row(
+                        tr("Eliminación de ruido", "Noise suppression"),
+                        Some(tr(
+                            "Filtro RNNoise en el micrófono: reduce el ruido de fondo constante (ventilador, zumbido, aire) \
+                             sin tocar la voz. Añade unos 10 ms de latencia al micrófono.",
+                            "RNNoise filter on the microphone: reduces steady background noise (fan, hum, room air) \
+                             without touching your voice. Adds about 10 ms of microphone latency.",
+                        )),
+                        Switch::new("noise-suppression").checked(audio.noise_suppression).disabled(!audio.mic_enabled).on_change(
+                            on(main, |m, on: &bool, _, cx| {
+                                m.config.audio.noise_suppression = *on;
+                                m.audio_changed(cx);
+                            }),
+                        ),
+                        cx,
+                    ),
+                    row(
+                        tr("Puerta de ruido", "Noise gate"),
+                        Some(tr(
+                            "Silencia el micrófono cuando el nivel baja del umbral: evita que se oiga el fondo entre frase y frase.",
+                            "Mutes the microphone when the level drops below the threshold: keeps background out between sentences.",
+                        )),
+                        Switch::new("noise-gate").checked(audio.noise_gate).disabled(!audio.mic_enabled).on_change(
+                            on(main, |m, on: &bool, _, cx| {
+                                m.config.audio.noise_gate = *on;
+                                m.audio_changed(cx);
+                            }),
+                        ),
+                        cx,
+                    ),
+                    row(
+                        tr("Umbral de la puerta", "Gate threshold"),
+                        Some(tr(
+                            "Los sonidos por debajo de este nivel se silencian; por encima, la puerta se abre y se retiene 120 ms para no cortar la voz.",
+                            "Sounds below this level are muted; above it, the gate opens and holds for 120 ms so speech is not cut off.",
+                        )),
+                        h_flex()
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Slider::new(&self.noise_gate_slider).disabled(!audio.mic_enabled || !audio.noise_gate)),
+                            )
+                            .child(div().w(px(56.)).text_xs().child(format!("{:.0} dB", audio.noise_gate_db))),
+                        cx,
+                    ),
                 ],
                 cx,
             ))
@@ -1383,16 +1447,35 @@ impl SettingsView {
             RecordCodec::Hevc => "HEVC",
             RecordCodec::H264 => "H.264",
         };
+        let record_kbps = quality
+            .bitrate_kbps(m.config.video.width, m.config.video.height, m.config.video.fps)
+            .unwrap_or(0);
+        let mb_per_min = u64::from(record_kbps) * 60 / (8 * 1024);
         let summary = match quality {
-            RecordQuality::High => trf!(
-                "Usa un codificador {codec_name} por hardware propio con calidad constante alta ({}×{} {} fps): texto y detalles nítidos sin depender del bitrate de emisión.",
-                "Uses its own {codec_name} hardware encoder at high constant quality ({}×{} {} fps): sharp text and detail regardless of the stream bitrate.",
-                m.config.video.width, m.config.video.height, m.config.video.fps,
-            ),
             RecordQuality::Indistinguishable => trf!(
-                "Usa un codificador {codec_name} por hardware propio con calidad casi sin pérdidas ({}×{} {} fps): máxima nitidez para edición y texto pequeño.",
-                "Uses its own {codec_name} hardware encoder at near-lossless quality ({}×{} {} fps): maximum sharpness for editing and small text.",
-                m.config.video.width, m.config.video.height, m.config.video.fps,
+                "Usa un codificador {codec_name} por hardware propio con calidad casi sin pérdidas ({}×{} {} fps, ~{} kbps, ≈{} MB por minuto): máxima nitidez para edición y texto pequeño.",
+                "Uses its own {codec_name} hardware encoder at near-lossless quality ({}×{} {} fps, ~{} kbps, ≈{} MB per minute): maximum sharpness for editing and small text.",
+                m.config.video.width, m.config.video.height, m.config.video.fps, record_kbps, mb_per_min,
+            ),
+            RecordQuality::High => trf!(
+                "Usa un codificador {codec_name} por hardware propio con calidad constante alta ({}×{} {} fps, ~{} kbps, ≈{} MB por minuto): texto y detalles nítidos sin depender del bitrate de emisión.",
+                "Uses its own {codec_name} hardware encoder at high constant quality ({}×{} {} fps, ~{} kbps, ≈{} MB per minute): sharp text and detail regardless of the stream bitrate.",
+                m.config.video.width, m.config.video.height, m.config.video.fps, record_kbps, mb_per_min,
+            ),
+            RecordQuality::Medium => trf!(
+                "Usa un codificador {codec_name} por hardware propio con calidad media ({}×{} {} fps, ~{} kbps, ≈{} MB por minuto): buen equilibrio entre nitidez y tamaño de archivo.",
+                "Uses its own {codec_name} hardware encoder at medium quality ({}×{} {} fps, ~{} kbps, ≈{} MB per minute): a good balance between sharpness and file size.",
+                m.config.video.width, m.config.video.height, m.config.video.fps, record_kbps, mb_per_min,
+            ),
+            RecordQuality::Low => trf!(
+                "Usa un codificador {codec_name} por hardware propio con calidad baja ({}×{} {} fps, ~{} kbps, ≈{} MB por minuto): archivos ligeros para sesiones largas.",
+                "Uses its own {codec_name} hardware encoder at low quality ({}×{} {} fps, ~{} kbps, ≈{} MB per minute): lightweight files for long sessions.",
+                m.config.video.width, m.config.video.height, m.config.video.fps, record_kbps, mb_per_min,
+            ),
+            RecordQuality::ExtraLow => trf!(
+                "Usa un codificador {codec_name} por hardware propio con calidad extra baja ({}×{} {} fps, ~{} kbps, ≈{} MB por minuto): mínima carga de disco para grabaciones muy largas o pantalla básica.",
+                "Uses its own {codec_name} hardware encoder at extra low quality ({}×{} {} fps, ~{} kbps, ≈{} MB per minute): minimal disk use for very long recordings or basic screen capture.",
+                m.config.video.width, m.config.video.height, m.config.video.fps, record_kbps, mb_per_min,
             ),
             RecordQuality::SameAsStream => tr(
                 "La grabación reutiliza el vídeo ya codificado para el directo: no añade carga al codificador.",
@@ -1428,8 +1511,8 @@ impl SettingsView {
                         row(
                             tr("Calidad", "Quality"),
                             Some(tr(
-                                "Alta calidad graba con mayor nitidez y color fiel sin depender del bitrate de emisión.",
-                                "High quality records sharper, with accurate color, regardless of the stream bitrate.",
+                                "A menor calidad, archivos más ligeros. Alta y muy alta dan máxima nitidez; media, baja y extra baja usan el mismo codificador propio con un bitrate objetivo menor.",
+                                "Lower quality means lighter files. High and very high give maximum sharpness; medium, low and extra low use the same dedicated encoder with a lower target bitrate.",
                             )),
                             choice(
                                 "record-quality",
@@ -1461,6 +1544,22 @@ impl SettingsView {
                                     m.settings_changed(cx);
                                 },
                             ),
+                            app,
+                        ),
+                        row(
+                            tr("Grabación multipista", "Multitrack recording"),
+                            Some(tr(
+                                "Además de la mezcla final, guarda una pista de audio separada por el micrófono, \
+                                 el audio del sistema y cada fuente «Audio de aplicación», para mezclarlas por separado después.",
+                                "In addition to the final mix, saves a separate audio track for the microphone, \
+                                 system audio and each “Application audio” source, so you can mix them separately later.",
+                            )),
+                            Switch::new("record-multitrack")
+                                .checked(m.config.output.record_multitrack)
+                                .on_change(on(&main, |m, on: &bool, _, cx| {
+                                    m.config.output.record_multitrack = *on;
+                                    m.settings_changed(cx);
+                                })),
                             app,
                         ),
                     ],

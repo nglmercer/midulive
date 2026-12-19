@@ -331,17 +331,32 @@ pub enum RecordQuality {
     High,
     /// Calidad muy alta (archivos más grandes, máxima nitidez para texto y edición).
     Indistinguishable,
+    /// Calidad media: archivos mucho más ligeros que alta, buena nitidez.
+    Medium,
+    /// Calidad baja: pensada para sesiones largas con poco espacio de disco.
+    Low,
+    /// Calidad extra baja: mínima carga de disco para grabaciones largas o básicas.
+    ExtraLow,
 }
 
 impl RecordQuality {
-    pub const ALL: [RecordQuality; 3] =
-        [RecordQuality::High, RecordQuality::Indistinguishable, RecordQuality::SameAsStream];
+    pub const ALL: [RecordQuality; 6] = [
+        RecordQuality::Indistinguishable,
+        RecordQuality::High,
+        RecordQuality::Medium,
+        RecordQuality::Low,
+        RecordQuality::ExtraLow,
+        RecordQuality::SameAsStream,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             RecordQuality::SameAsStream => tr("Igual que la emisión", "Same as stream"),
             RecordQuality::High => tr("Alta calidad (recomendado)", "High quality (recommended)"),
             RecordQuality::Indistinguishable => tr("Calidad muy alta (archivos grandes)", "Very high quality (large files)"),
+            RecordQuality::Medium => tr("Calidad media", "Medium quality"),
+            RecordQuality::Low => tr("Calidad baja", "Low quality"),
+            RecordQuality::ExtraLow => tr("Calidad extra baja", "Extra low quality"),
         }
     }
 
@@ -352,8 +367,11 @@ impl RecordQuality {
     pub fn vt_quality(self) -> Option<f32> {
         match self {
             RecordQuality::SameAsStream => None,
-            RecordQuality::High => Some(0.84),
             RecordQuality::Indistinguishable => Some(0.92),
+            RecordQuality::High => Some(0.84),
+            RecordQuality::Medium => Some(0.64),
+            RecordQuality::Low => Some(0.44),
+            RecordQuality::ExtraLow => Some(0.24),
         }
     }
 
@@ -362,13 +380,23 @@ impl RecordQuality {
     pub fn bitrate_kbps(self, width: u32, height: u32, fps: u32) -> Option<u32> {
         let base = match self {
             RecordQuality::SameAsStream => return None,
-            RecordQuality::High => 18_000.0,
             RecordQuality::Indistinguishable => 35_000.0,
+            RecordQuality::High => 18_000.0,
+            RecordQuality::Medium => 6_000.0,
+            RecordQuality::Low => 3_000.0,
+            RecordQuality::ExtraLow => 1_500.0,
         };
         let pixels = (f64::from(width.max(1)) * f64::from(height.max(1))) / (1920.0 * 1080.0);
         let rate = (f64::from(fps.max(1)) / 30.0).powf(0.7);
         let kbps = (base * pixels * rate / 500.0).round() as u32 * 500;
-        Some(kbps.clamp(4_000, 120_000))
+        let min = match self {
+            RecordQuality::ExtraLow => 300,
+            RecordQuality::Low => 600,
+            RecordQuality::Medium => 1_200,
+            RecordQuality::Indistinguishable | RecordQuality::High => 4_000,
+            RecordQuality::SameAsStream => unreachable!(),
+        };
+        Some(kbps.clamp(min, 120_000))
     }
 }
 
@@ -528,6 +556,9 @@ pub struct OutputSettings {
     /// Baja el bitrate de vídeo mientras algún destino está saturado y lo
     /// recupera poco a poco cuando la red se normaliza.
     pub dynamic_bitrate: bool,
+    /// Graba las pistas de micrófono, sistema y aplicación por separado (además
+    /// de la mezcla final), para poder editarlas después.
+    pub record_multitrack: bool,
 }
 
 impl Default for OutputSettings {
@@ -551,6 +582,7 @@ impl Default for OutputSettings {
             // ≈10 minutos de reintentos (ver `output::retry_delay`).
             max_reconnect_attempts: 60,
             dynamic_bitrate: true,
+            record_multitrack: true,
         }
     }
 }
@@ -570,9 +602,19 @@ pub struct AudioSettings {
     /// Filtro de graves y compresor en el micrófono (evitan los golpes de aire
     /// y que la voz sature al acercarse o subir el tono).
     pub voice_processing: bool,
+    /// Eliminación de ruido RNNoise en el micrófono.
+    pub noise_suppression: bool,
+    /// Puerta de ruido: silencia el micrófono cuando no hablas.
+    pub noise_gate: bool,
+    /// Umbral de la puerta de ruido en dBFS (se abre al superarlo).
+    pub noise_gate_db: f32,
     pub system_enabled: bool,
     pub system_volume: f32,
     pub system_muted: bool,
+    /// Volumen del bus de las fuentes «Audio de aplicación».
+    pub app_volume: f32,
+    /// Silencia todas las fuentes «Audio de aplicación».
+    pub app_muted: bool,
 }
 
 impl Default for AudioSettings {
@@ -584,11 +626,16 @@ impl Default for AudioSettings {
             mic_volume: 1.0,
             mic_muted: false,
             voice_processing: true,
+            noise_suppression: false,
+            noise_gate: false,
+            noise_gate_db: -40.0,
             // Desactivado de serie: requiere el permiso de grabación de pantalla y
             // es mejor pedirlo cuando el usuario lo activa, no al primer arranque.
             system_enabled: false,
             system_volume: 1.0,
             system_muted: false,
+            app_volume: 1.0,
+            app_muted: false,
         }
     }
 }
@@ -849,6 +896,49 @@ impl Countdown {
     }
 }
 
+/// «Audio de aplicación»: el sonido de una aplicación concreta (PipeWire en
+/// Linux) entra en la mezcla como una fuente más, con su propio volumen y mute.
+/// No se dibuja: sólo aporta audio mientras la fuente está visible.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApplicationAudio {
+    /// Aplicación elegida (`application.name`), p. ej. «zen».
+    pub app: String,
+    /// Flujo concreto (`media.name`) si la aplicación tiene varios; vacío = cualquiera.
+    pub stream: String,
+    /// `object.serial` del flujo en PipeWire al elegirlo: sólo es una pista
+    /// para reencontrar el mismo flujo cuando el servidor lo recrea.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<u32>,
+    /// Volumen de esta fuente (1 = sin tocar).
+    pub volume: f32,
+    /// Silencia esta fuente.
+    pub muted: bool,
+}
+
+impl Default for ApplicationAudio {
+    fn default() -> Self {
+        Self { app: String::new(), stream: String::new(), serial: None, volume: 1.0, muted: false }
+    }
+}
+
+impl ApplicationAudio {
+    /// ¿Tiene una aplicación elegida?
+    pub fn is_selected(&self) -> bool {
+        !self.app.trim().is_empty()
+    }
+
+    /// Texto visible del flujo elegido: «app» o «app — flujo».
+    pub fn label(&self) -> String {
+        let (app, stream) = (self.app.trim(), self.stream.trim());
+        if stream.is_empty() || stream == app {
+            app.to_string()
+        } else {
+            format!("{app} — {stream}")
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum SourceKind {
     Display {
@@ -881,6 +971,9 @@ pub enum SourceKind {
     Browser(BrowserSource),
     /// Suscripciones y regalos de Twitch: sólo salen en la emisión de Twitch.
     TwitchAlerts(TwitchAlertStyle),
+    /// Audio de una aplicación: sin imagen, sólo suma sonido a la mezcla
+    /// mientras la fuente está visible.
+    ApplicationAudio(ApplicationAudio),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1278,7 +1371,13 @@ impl SourceKind {
                 | SourceKind::Chat(_)
                 | SourceKind::ChatFeed(_)
                 | SourceKind::TwitchAlerts(_)
+                | SourceKind::ApplicationAudio(_)
         )
+    }
+
+    /// Fuentes que se dibujan en el lienzo. El audio de aplicación no tiene imagen.
+    pub fn is_visual(&self) -> bool {
+        !matches!(self, SourceKind::ApplicationAudio(_))
     }
 
     /// Fuentes con imagen propia: admiten máscara, borde y sombra.
@@ -1313,6 +1412,7 @@ impl SourceKind {
             SourceKind::ChatFeed(_) => "Chat",
             SourceKind::Browser(_) => tr("Navegador", "Browser"),
             SourceKind::TwitchAlerts(_) => tr("Alertas de Twitch", "Twitch alerts"),
+            SourceKind::ApplicationAudio(_) => tr("Audio de aplicación", "Application audio"),
         }
     }
 }
@@ -1893,6 +1993,7 @@ impl Config {
             self.output.audio_bitrate_kbps = 160;
         }
         self.audio.mic_volume = finite_clamp(self.audio.mic_volume, 1.0, 0.0, 2.0);
+        self.audio.noise_gate_db = finite_clamp(self.audio.noise_gate_db, -40.0, -70.0, -20.0);
         self.audio.system_volume = finite_clamp(self.audio.system_volume, 1.0, 0.0, 2.0);
         self.ui.dock_height = if self.ui.dock_height.is_finite() && self.ui.dock_height > 0.0 {
             self.ui.dock_height.clamp(100.0, 2000.0)
@@ -2177,6 +2278,24 @@ mod tests {
     }
 
     #[test]
+    fn mic_filter_settings_default_off_and_gate_threshold_is_clamped() {
+        let mut cfg = Config::default();
+        assert!(cfg.audio.voice_processing, "el paso alto + compresor sigue activo por defecto");
+        assert!(!cfg.audio.noise_suppression);
+        assert!(!cfg.audio.noise_gate);
+        assert_eq!(cfg.audio.noise_gate_db, -40.0);
+        cfg.audio.noise_gate_db = f32::NAN;
+        cfg.normalize();
+        assert_eq!(cfg.audio.noise_gate_db, -40.0);
+        cfg.audio.noise_gate_db = -5.0;
+        cfg.normalize();
+        assert_eq!(cfg.audio.noise_gate_db, -20.0);
+        cfg.audio.noise_gate_db = -100.0;
+        cfg.normalize();
+        assert_eq!(cfg.audio.noise_gate_db, -70.0);
+    }
+
+    #[test]
     fn stream_bitrate_respects_every_active_destination() {
         let mut config = Config::default();
         config.output.video_bitrate_kbps = 10_000;
@@ -2189,6 +2308,32 @@ mod tests {
         config.destinations.iter_mut().find(|d| d.platform == Platform::Kick).unwrap().enabled = true;
         assert_eq!(config.stream_bitrate(Canvas::Main), 8_000);
         assert_eq!(config.stream_bitrate(Canvas::Vertical), config.vertical.bitrate_kbps, "cada lienzo, los suyos");
+    }
+
+    #[test]
+    fn recording_quality_presets_cover_lower_bitrates_in_order() {
+        let hd = |q: RecordQuality| q.bitrate_kbps(1920, 1080, 30).unwrap();
+        assert_eq!(hd(RecordQuality::Indistinguishable), 35_000);
+        assert_eq!(hd(RecordQuality::High), 18_000);
+        assert_eq!(hd(RecordQuality::Medium), 6_000);
+        assert_eq!(hd(RecordQuality::Low), 3_000);
+        assert_eq!(hd(RecordQuality::ExtraLow), 1_500);
+        for pair in [
+            RecordQuality::Indistinguishable,
+            RecordQuality::High,
+            RecordQuality::Medium,
+            RecordQuality::Low,
+            RecordQuality::ExtraLow,
+        ]
+        .windows(2)
+        {
+            assert!(hd(pair[0]) > hd(pair[1]), "{:?} debe superar a {:?}", pair[0], pair[1]);
+        }
+        assert_eq!(RecordQuality::SameAsStream.bitrate_kbps(1920, 1080, 30), None);
+        // El bitrate escala con la resolución y respeta mínimos propios.
+        assert!(hd(RecordQuality::Medium) > RecordQuality::Medium.bitrate_kbps(1280, 720, 30).unwrap());
+        assert!(RecordQuality::ExtraLow.bitrate_kbps(640, 360, 30).unwrap() >= 300);
+        assert_eq!(RecordQuality::ALL.last(), Some(&RecordQuality::SameAsStream));
     }
 
     #[test]
