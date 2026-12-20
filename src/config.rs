@@ -382,12 +382,14 @@ impl RecordQuality {
             RecordQuality::SameAsStream => return None,
             RecordQuality::Indistinguishable => 35_000.0,
             RecordQuality::High => 18_000.0,
-            RecordQuality::Medium => 6_000.0,
-            RecordQuality::Low => 3_000.0,
-            RecordQuality::ExtraLow => 1_500.0,
+            RecordQuality::Medium => 4_000.0,
+            RecordQuality::Low => 2_000.0,
+            RecordQuality::ExtraLow => 1_000.0,
         };
         let pixels = (f64::from(width.max(1)) * f64::from(height.max(1))) / (1920.0 * 1080.0);
-        let rate = (f64::from(fps.max(1)) / 30.0).powf(0.7);
+        // sqrt(fps/30): 60 fps cuesta ~1.41×, no 1.62×; así las calidades
+        // bajas siguen siendo ligeras en grabaciones a 60 fps.
+        let rate = (f64::from(fps.max(1)) / 30.0).sqrt();
         let kbps = (base * pixels * rate / 500.0).round() as u32 * 500;
         let min = match self {
             RecordQuality::ExtraLow => 300,
@@ -2315,9 +2317,13 @@ mod tests {
         let hd = |q: RecordQuality| q.bitrate_kbps(1920, 1080, 30).unwrap();
         assert_eq!(hd(RecordQuality::Indistinguishable), 35_000);
         assert_eq!(hd(RecordQuality::High), 18_000);
-        assert_eq!(hd(RecordQuality::Medium), 6_000);
-        assert_eq!(hd(RecordQuality::Low), 3_000);
-        assert_eq!(hd(RecordQuality::ExtraLow), 1_500);
+        assert_eq!(hd(RecordQuality::Medium), 4_000);
+        assert_eq!(hd(RecordQuality::Low), 2_000);
+        assert_eq!(hd(RecordQuality::ExtraLow), 1_000);
+        // A 60 fps el coste sube con raíz de 2, no con 2^0.7.
+        assert_eq!(RecordQuality::Medium.bitrate_kbps(1920, 1080, 60), Some(5_500));
+        assert_eq!(RecordQuality::Low.bitrate_kbps(1920, 1080, 60), Some(3_000));
+        assert_eq!(RecordQuality::ExtraLow.bitrate_kbps(1920, 1080, 60), Some(1_500));
         for pair in [
             RecordQuality::Indistinguishable,
             RecordQuality::High,
