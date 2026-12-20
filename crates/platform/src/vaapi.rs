@@ -307,3 +307,50 @@ fn vaapi_encodes_both_codecs_and_preserves_pts_across_bitrate_changes() {
         }
     }
 }
+
+#[cfg(all(test, midulive_vaapi))]
+#[test]
+#[ignore = "requiere VA-API con HEVC y ffprobe"]
+fn vaapi_hevc_preserves_visible_dimensions() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    // Al rotar el lienzo, el relleno pasa del borde inferior al derecho.
+    // El caso alineado evita aplicar un recorte fijo de ocho píxeles.
+    for (width, height) in [(1920, 1080), (1080, 1920), (1920, 1088), (1280, 720)] {
+        let mut encoder =
+            VaapiEncoder::new(width, height, 30, 4000, 2, true, Profile::High, false).unwrap();
+        let stride = width as usize;
+        let pixels = stride * height as usize;
+        encoder
+            .native
+            .send(&vec![16; pixels], stride, &vec![128; pixels / 2], stride, 123, true)
+            .unwrap();
+        let (packet, pts, keyframe) = match encoder.native.receive().unwrap() {
+            Some(packet) => packet,
+            None => {
+                encoder.native.flush().unwrap();
+                encoder.native.receive().unwrap().expect("sin paquete HEVC")
+            }
+        };
+        assert!(keyframe);
+        assert_eq!(pts, 123);
+
+        let mut probe = Command::new("ffprobe")
+            .args([
+                "-v", "error", "-f", "hevc", "-show_entries", "stream=width,height",
+                "-of", "csv=p=0", "pipe:0",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        probe.stdin.take().unwrap().write_all(packet).unwrap();
+        let output = probe.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim(),
+            format!("{width},{height}")
+        );
+    }
+}

@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include <libavcodec/avcodec.h>
+#include <libavcodec/bsf.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/opt.h>
 
@@ -163,6 +164,68 @@ int midulive_va_flush(MiduliveVaEncoder *encoder) {
     return rc == AVERROR_EOF ? 0 : rc;
 }
 
+static int is_aligned_dimension(int visible, int coded) {
+    if (visible == coded)
+        return 1;
+    for (int block = 8; block <= 64; block *= 2)
+        if (coded == FFALIGN(visible, block))
+            return 1;
+    return 0;
+}
+
+// Algunos drivers VA-API anuncian en el SPS el tamaño alineado (p. ej.
+// 1920x1088 para 1080p) sin la ventana de conformidad. Sólo se inspeccionan
+// los fotogramas clave HEVC, antes de extraer el hvcC para MP4 y RTMP.
+static void fix_hevc_padding(AVPacket *packet, int width, int height) {
+    AVCodecParserContext *parser = av_parser_init(AV_CODEC_ID_HEVC);
+    if (!parser)
+        return;
+    AVCodecContext *ctx = avcodec_alloc_context3(NULL);
+    AVBSFContext *filter = NULL;
+    AVPacket *copy = NULL;
+    if (!ctx)
+        goto done;
+    ctx->codec_id = AV_CODEC_ID_HEVC;
+    parser->flags |= PARSER_FLAG_COMPLETE_FRAMES;
+    uint8_t *data;
+    int size;
+    if (av_parser_parse2(parser, ctx, &data, &size, packet->data, packet->size,
+                         packet->pts, packet->dts, packet->pos) < 0)
+        goto done;
+
+    // No sobrescribir recortes del driver ni ocultar un cambio de resolución.
+    int right = parser->width - width;
+    int bottom = parser->height - height;
+    if ((!right && !bottom) ||
+        parser->width != parser->coded_width || parser->height != parser->coded_height ||
+        !is_aligned_dimension(width, parser->width) || !is_aligned_dimension(height, parser->height))
+        goto done;
+
+    const AVBitStreamFilter *bsf = av_bsf_get_by_name("hevc_metadata");
+    if (!bsf || av_bsf_alloc(bsf, &filter) < 0)
+        goto done;
+    filter->par_in->codec_type = AVMEDIA_TYPE_VIDEO;
+    filter->par_in->codec_id = AV_CODEC_ID_HEVC;
+    filter->time_base_in = (AVRational){1, 1000};
+    if (av_opt_set_int(filter->priv_data, "crop_right", right, 0) < 0 ||
+        av_opt_set_int(filter->priv_data, "crop_bottom", bottom, 0) < 0 ||
+        av_bsf_init(filter) < 0)
+        goto done;
+
+    // Si el filtro no está disponible o rechaza el SPS, conservar el original.
+    copy = av_packet_clone(packet);
+    if (copy && av_bsf_send_packet(filter, copy) == 0 &&
+        av_bsf_receive_packet(filter, copy) == 0) {
+        av_packet_unref(packet);
+        av_packet_move_ref(packet, copy);
+    }
+done:
+    av_packet_free(&copy);
+    av_bsf_free(&filter);
+    avcodec_free_context(&ctx);
+    av_parser_close(parser);
+}
+
 int midulive_va_receive(MiduliveVaEncoder *encoder, MiduliveVaPacket *out) {
     AVPacket *packet = encoder->packet;
     av_packet_unref(packet);
@@ -171,6 +234,8 @@ int midulive_va_receive(MiduliveVaEncoder *encoder, MiduliveVaPacket *out) {
         return 0;
     if (rc < 0)
         return rc;
+    if (encoder->codec->codec_id == AV_CODEC_ID_HEVC && (packet->flags & AV_PKT_FLAG_KEY))
+        fix_hevc_padding(packet, encoder->codec->width, encoder->codec->height);
     out->data = packet->data;
     out->len = packet->size;
     out->pts = packet->pts;
